@@ -4,8 +4,18 @@ use amazing_hand::{bus::Bus, config::Config, hand::Hands, sim::SimBus, Model};
 
 fn main() {
     for (cfg, ids, model, name) in [
-        (Config::default_right(), (1..=8).collect::<Vec<u8>>(), Model::Scs0009, "open"),
-        (Config::default_both(), (1..=8).chain(11..=18).collect(), Model::Scs0009, "spread"),
+        (
+            Config::default_right(),
+            (1..=8).collect::<Vec<u8>>(),
+            Model::Scs0009,
+            "open",
+        ),
+        (
+            Config::default_both(),
+            (1..=8).chain(11..=18).collect(),
+            Model::Scs0009,
+            "spread",
+        ),
     ] {
         let sim = SimBus::new(model, ids);
         let log = sim.log.clone();
