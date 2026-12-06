@@ -1,0 +1,311 @@
+//! Finger-level control of one or two hands on a shared bus.
+
+use std::thread::sleep;
+use std::time::Duration;
+
+use feetech::model::reg;
+use feetech::Model;
+
+use crate::bus::Bus;
+use crate::config::{Config, FingerName, HandConfig, Side};
+use crate::gesture::{Gesture, Library, Step};
+use crate::{Error, Result};
+
+/// Settle time after each frame, as in Pollen's `Move_*` helpers (5 ms).
+const STEP_SETTLE: Duration = Duration::from_millis(5);
+
+/// One or more hands sharing a servo bus.
+pub struct Hands {
+    bus: Bus,
+    config: Config,
+    library: Library,
+    /// Hands this object drives (indices into `config.hands`).
+    selected: Vec<usize>,
+}
+
+impl Hands {
+    /// Drive every hand in `config`.
+    pub fn new(bus: Bus, config: Config) -> Self {
+        let selected = (0..config.hands.len()).collect();
+        let mut h = Self {
+            bus,
+            config,
+            library: Library::builtin(),
+            selected,
+        };
+        h.sync_model();
+        h
+    }
+
+    /// Only drive the hand(s) on `side`.
+    pub fn select_side(&mut self, side: Side) -> Result<()> {
+        let sel: Vec<usize> = (0..self.config.hands.len())
+            .filter(|i| self.config.hands[*i].side == side)
+            .collect();
+        if sel.is_empty() {
+            return Err(Error::Invalid(format!("no {side} hand in the config")));
+        }
+        self.selected = sel;
+        self.sync_model();
+        Ok(())
+    }
+
+    fn sync_model(&mut self) {
+        if let Some(model) = self
+            .selected
+            .first()
+            .and_then(|i| self.config.hands[*i].model().ok())
+        {
+            self.bus.set_model(model);
+        }
+    }
+
+    /// Use a different gesture library (e.g. a user file).
+    pub fn set_library(&mut self, library: Library) {
+        self.library = library;
+    }
+
+    /// Gesture library in use.
+    pub fn library(&self) -> &Library {
+        &self.library
+    }
+
+    /// The bus, for low-level access.
+    pub fn bus(&mut self) -> &mut Bus {
+        &mut self.bus
+    }
+
+    /// The configuration.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Mutable configuration (for calibration).
+    pub fn config_mut(&mut self) -> &mut Config {
+        &mut self.config
+    }
+
+    fn hands(&self) -> impl Iterator<Item = &HandConfig> {
+        self.selected.iter().map(|i| &self.config.hands[*i])
+    }
+
+    /// IDs of every servo driven.
+    pub fn ids(&self) -> Vec<u8> {
+        self.hands().flat_map(|h| h.fingers.ids()).collect()
+    }
+
+    /// Torque on or off for every servo, in one frame.
+    pub fn torque(&mut self, on: bool) -> Result<()> {
+        let ids = self.ids();
+        self.bus.sync_torque(&ids, on)
+    }
+
+    /// Encode a set of finger moves for all selected hands as one SYNC WRITE.
+    fn write_moves(&mut self, moves: &[(usize, FingerName, f32, f32, f32)]) -> Result<()> {
+        let mut ids = Vec::with_capacity(moves.len() * 2);
+        let mut data = Vec::with_capacity(moves.len() * 12);
+        for &(hand, finger, a1, a2, speed) in moves {
+            let h = &self.config.hands[hand];
+            let model: Model = h.model()?;
+            let f = h.fingers.get(finger);
+            let speed = speed * h.speed_scale;
+            for (m, angle) in [(0, a1), (1, a2)] {
+                ids.push(f.ids[m]);
+                data.extend_from_slice(&model.goal_block(f.servo_deg(m, angle), speed));
+            }
+        }
+        self.bus.sync_write(reg::GOAL_POSITION, 6, &ids, &data)?;
+        sleep(STEP_SETTLE);
+        Ok(())
+    }
+
+    /// Move one finger: `a1`, `a2` in degrees from the middle, `speed` in rad/s.
+    ///
+    /// Equivalent of Pollen's `Move_Index(Angle_1, Angle_2, Speed)` and friends.
+    pub fn move_finger(&mut self, finger: FingerName, a1: f32, a2: f32, speed: f32) -> Result<()> {
+        let moves: Vec<_> = self
+            .selected
+            .iter()
+            .map(|h| (*h, finger, a1, a2, speed))
+            .collect();
+        self.write_moves(&moves)
+    }
+
+    fn play_step_index(&mut self, gesture: &Gesture, i: usize) -> Result<u32> {
+        let mut moves = Vec::new();
+        let mut wait = 0;
+        for &h in &self.selected {
+            let step: &Step = &gesture.steps(self.config.hands[h].side)[i];
+            wait = wait.max(step.wait_ms);
+            for (finger, t) in &step.targets {
+                moves.push((h, *finger, t.m1, t.m2, step.speed_for(*finger)));
+            }
+        }
+        self.write_moves(&moves)?;
+        Ok(wait)
+    }
+
+    /// Play a gesture by name on every selected hand.
+    pub fn run_gesture(&mut self, name: &str) -> Result<()> {
+        let gesture = self.library.get(name)?.clone();
+        let n = gesture.steps(Side::Right).len();
+        for i in 0..n {
+            let wait = self.play_step_index(&gesture, i)?;
+            if wait > 0 {
+                sleep(Duration::from_millis(wait as u64));
+            }
+        }
+        Ok(())
+    }
+
+    /// Play Pollen's demo loop `loops` times (0 = forever).
+    ///
+    /// `on_gesture` is called with each gesture name before it plays; return
+    /// `false` from it to stop.
+    pub fn run_demo(&mut self, loops: u32, mut on_gesture: impl FnMut(&str) -> bool) -> Result<()> {
+        let demo = self.library.demo.clone();
+        let mut done = 0;
+        while loops == 0 || done < loops {
+            for entry in &demo {
+                if !on_gesture(&entry.gesture) {
+                    return Ok(());
+                }
+                self.run_gesture(&entry.gesture)?;
+                sleep(Duration::from_millis(entry.hold_ms as u64));
+            }
+            done += 1;
+        }
+        Ok(())
+    }
+
+    /// Read every servo's present position (degrees from the mechanical middle).
+    pub fn read_positions(&mut self) -> Result<Vec<(u8, f32)>> {
+        let ids = self.ids();
+        ids.into_iter()
+            .map(|id| Ok((id, self.bus.read_position_deg(id)?)))
+            .collect()
+    }
+
+    /// Store the current servo positions as the calibrated middle positions.
+    ///
+    /// Same procedure as Pollen's `get_zeros`: torque off, the user places every
+    /// finger straight in the middle, then the positions are read.
+    pub fn capture_middle(&mut self) -> Result<()> {
+        for idx in self.selected.clone() {
+            for finger in FingerName::ALL {
+                let ids = self.config.hands[idx].fingers.get(finger).ids;
+                let mut mid = [0.0f32; 2];
+                for m in 0..2 {
+                    let deg = self.bus.read_position_deg(ids[m])?;
+                    mid[m] = (deg * 10.0).round() / 10.0;
+                }
+                self.config.hands[idx].fingers.get_mut(finger).middle_deg = mid;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::SimBus;
+
+    fn sim_hands(config: Config) -> (Hands, SimBus) {
+        let model = config.hands[0].model().unwrap();
+        let ids: Vec<u8> = config.hands.iter().flat_map(|h| h.fingers.ids()).collect();
+        let sim = SimBus::new(model, ids);
+        (Hands::new(Bus::new(Box::new(sim.clone())), config), sim)
+    }
+
+    fn pos(sim: &SimBus, id: u8) -> f32 {
+        let st = sim.state();
+        let s = st.lock().unwrap();
+        let servo = &s[&id];
+        servo
+            .model
+            .steps_to_deg(servo.read_u16(reg::PRESENT_POSITION))
+    }
+
+    #[test]
+    fn close_moves_all_fingers_in_one_frame() {
+        let (mut hands, sim) = sim_hands(Config::default_right());
+        hands.run_gesture("close").unwrap();
+        let log = sim.log.lock().unwrap();
+        assert_eq!(log.len(), 1, "one SYNC WRITE");
+        assert_eq!(log[0][4], 0x83);
+        drop(log);
+        assert!((pos(&sim, 1) - 90.0).abs() < 0.5);
+        assert!((pos(&sim, 2) + 90.0).abs() < 0.5);
+        assert!((pos(&sim, 7) - 90.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn calibration_offsets_apply() {
+        let mut config = Config::default_right();
+        config.hands[0].fingers.index.middle_deg = [3.0, -5.0];
+        config.hands[0].fingers.index.invert = [false, true];
+        let (mut hands, sim) = sim_hands(config);
+        hands
+            .move_finger(FingerName::Index, 30.0, 30.0, 7.0)
+            .unwrap();
+        assert!((pos(&sim, 1) - 33.0).abs() < 0.5);
+        assert!((pos(&sim, 2) + 35.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn both_hands_play_mirrored_gesture_together() {
+        let (mut hands, sim) = sim_hands(Config::default_both());
+        hands.run_gesture("perfect").unwrap();
+        assert_eq!(sim.log.lock().unwrap().len(), 1);
+        // Right thumb (7, 8) -> (65, 12); left thumb (17, 18) -> (-12, -65).
+        assert!((pos(&sim, 7) - 65.0).abs() < 0.5);
+        assert!((pos(&sim, 18) + 65.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn side_selection() {
+        let (mut hands, sim) = sim_hands(Config::default_both());
+        hands.select_side(Side::Left).unwrap();
+        assert_eq!(hands.ids(), vec![11, 12, 13, 14, 15, 16, 17, 18]);
+        hands.run_gesture("close").unwrap();
+        assert!(pos(&sim, 1).abs() < 0.5, "right hand untouched");
+        assert!((pos(&sim, 11) - 90.0).abs() < 0.5);
+        let mut right_only = sim_hands(Config::default_right()).0;
+        assert!(right_only.select_side(Side::Left).is_err());
+    }
+
+    #[test]
+    fn capture_middle_reads_positions() {
+        let (mut hands, _sim) = sim_hands(Config::default_right());
+        hands.move_finger(FingerName::Ring, 4.0, -6.0, 7.0).unwrap();
+        hands.capture_middle().unwrap();
+        let ring = &hands.config().hands[0].fingers.ring;
+        assert!((ring.middle_deg[0] - 4.0).abs() < 0.5);
+        assert!((ring.middle_deg[1] + 6.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn sts3215_hand_uses_little_endian_and_scale() {
+        let mut config = Config::default_right();
+        config.hands[0].model = "STS3215".into();
+        config.hands[0].speed_scale = 10.0 / 7.0;
+        let (mut hands, sim) = sim_hands(config);
+        hands.run_gesture("open").unwrap();
+        assert!((pos(&sim, 1) + 35.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn every_builtin_gesture_plays_on_both_sides() {
+        let (mut hands, _) = sim_hands(Config::default_both());
+        let names: Vec<String> = hands
+            .library()
+            .gestures
+            .iter()
+            .map(|g| g.name.clone())
+            .collect();
+        for n in names {
+            hands.run_gesture(&n).unwrap();
+        }
+    }
+}

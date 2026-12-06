@@ -1,0 +1,309 @@
+//! Byte transports to the servo bus.
+//!
+//! Every Feetech exchange is "send one frame, then read a reply of known
+//! length" (or no reply for broadcast and SYNC WRITE). [`Transport::transfer`]
+//! captures exactly that, which lets the same bus code run over:
+//!
+//! * [`SerialTransport`]: a USB serial adapter wired to the servo bus (Seeed Bus
+//!   Servo Driver Board in USB mode, Waveshare bus servo adapter, Feetech
+//!   URT-1 / TTLinker). Works on Windows (`COM5`), Linux (`/dev/ttyUSB0`,
+//!   `/dev/ttyACM0`) and macOS (`/dev/cu.usbserial-*`).
+//! * [`NrfTransport`]: the nRF54L15 firmware's `ah xfer` shell command, so the
+//!   PC drives servos wired to the XIAO nRF54L15 Sense.
+//! * [`crate::sim::SimBus`]: simulated servos for tests and dry runs.
+
+use std::io::{Read, Write};
+use std::time::{Duration, Instant};
+
+use crate::{Error, Result};
+
+/// Something that can exchange Feetech frames with the servo bus.
+pub trait Transport: Send {
+    /// Send `tx`, then return exactly `rx_len` reply bytes (none if `rx_len` is 0).
+    ///
+    /// A missing or short reply is [`Error::Timeout`]; the caller decodes the bytes.
+    fn transfer(&mut self, tx: &[u8], rx_len: usize) -> Result<Vec<u8>>;
+
+    /// Short human-readable description (port name, "simulator", ...).
+    fn describe(&self) -> String;
+}
+
+/// Default time to wait for a servo reply over a direct serial link.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// List serial ports on this machine (name and a short description).
+pub fn list_ports() -> Result<Vec<(String, String)>> {
+    let ports = serialport::available_ports()?;
+    Ok(ports
+        .into_iter()
+        .map(|p| {
+            let info = match p.port_type {
+                serialport::SerialPortType::UsbPort(u) => format!(
+                    "USB {:04x}:{:04x} {}",
+                    u.vid,
+                    u.pid,
+                    u.product.or(u.manufacturer).unwrap_or_default()
+                ),
+                serialport::SerialPortType::BluetoothPort => "Bluetooth".into(),
+                serialport::SerialPortType::PciPort => "PCI".into(),
+                serialport::SerialPortType::Unknown => String::new(),
+            };
+            (p.port_name, info.trim().to_string())
+        })
+        .collect())
+}
+
+/// Direct connection to the servo bus through a USB serial adapter.
+pub struct SerialTransport {
+    port: Box<dyn serialport::SerialPort>,
+    name: String,
+    timeout: Duration,
+    echo: bool,
+}
+
+impl SerialTransport {
+    /// Open `port` at `baud` (Feetech factory default is 1 000 000).
+    pub fn open(port: &str, baud: u32) -> Result<Self> {
+        let handle = serialport::new(port, baud)
+            .timeout(Duration::from_millis(5))
+            .open()?;
+        Ok(Self {
+            port: handle,
+            name: port.to_string(),
+            timeout: DEFAULT_TIMEOUT,
+            echo: false,
+        })
+    }
+
+    /// Change how long to wait for a reply.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Set when TX and RX share one wire without a direction buffer, so every
+    /// byte sent is read back before the reply. Adapters with a buffer (the
+    /// Seeed and Waveshare boards) do not echo.
+    pub fn with_echo(mut self, echo: bool) -> Self {
+        self.echo = echo;
+        self
+    }
+
+    /// Change the baud rate of the open port (used by `scan --all-bauds`).
+    pub fn set_baud(&mut self, baud: u32) -> Result<()> {
+        self.port.set_baud_rate(baud)?;
+        Ok(())
+    }
+
+    fn read_n(&mut self, n: usize, deadline: Instant) -> Result<Option<Vec<u8>>> {
+        let mut buf = vec![0u8; n];
+        let mut got = 0;
+        while got < n {
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            match self.port.read(&mut buf[got..]) {
+                Ok(0) => {}
+                Ok(k) => got += k,
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(Some(buf))
+    }
+}
+
+impl Transport for SerialTransport {
+    fn transfer(&mut self, tx: &[u8], rx_len: usize) -> Result<Vec<u8>> {
+        // Drop stale bytes (late replies, line noise) before a new request.
+        self.port.clear(serialport::ClearBuffer::Input)?;
+        self.port.write_all(tx)?;
+        self.port.flush()?;
+        let deadline = Instant::now() + self.timeout;
+        if self.echo && self.read_n(tx.len(), deadline)?.is_none() {
+            return Err(Error::Timeout {
+                id: tx.get(2).copied().unwrap_or(0),
+            });
+        }
+        if rx_len == 0 {
+            return Ok(Vec::new());
+        }
+        self.read_n(rx_len, deadline)?.ok_or(Error::Timeout {
+            id: tx.get(2).copied().unwrap_or(0),
+        })
+    }
+
+    fn describe(&self) -> String {
+        self.name.clone()
+    }
+}
+
+/// Talks to servos through the nRF54L15 firmware over its USB console.
+///
+/// Each frame is sent as one shell line, `ah xfer <rx_len> <hex>`, and the
+/// firmware answers with a line `#OK <hex>` or `#ERR <reason>`. The servo bus
+/// itself runs at 1 Mbaud on the nRF54L15; the console link only carries
+/// these short lines.
+pub struct NrfTransport {
+    port: Box<dyn serialport::SerialPort>,
+    name: String,
+    timeout: Duration,
+    pending: Vec<u8>,
+}
+
+/// Console baud rate of the XIAO nRF54L15 (set in the board's devicetree).
+pub const NRF_CONSOLE_BAUD: u32 = 115_200;
+
+impl NrfTransport {
+    /// Open the XIAO nRF54L15's USB serial port.
+    pub fn open(port: &str) -> Result<Self> {
+        let handle = serialport::new(port, NRF_CONSOLE_BAUD)
+            .timeout(Duration::from_millis(10))
+            .open()?;
+        let mut t = Self {
+            port: handle,
+            name: port.to_string(),
+            timeout: Duration::from_millis(500),
+            pending: Vec::new(),
+        };
+        // Wake the shell and make sure the firmware is there.
+        t.command("ah version")?;
+        Ok(t)
+    }
+
+    /// Run one firmware shell command and return the text after `#OK`.
+    pub fn command(&mut self, line: &str) -> Result<String> {
+        self.port.clear(serialport::ClearBuffer::Input)?;
+        self.pending.clear();
+        self.port.write_all(line.as_bytes())?;
+        self.port.write_all(b"\r\n")?;
+        self.port.flush()?;
+        let deadline = Instant::now() + self.timeout;
+        loop {
+            if let Some(reply) = self.next_marker_line()? {
+                return reply;
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::Firmware(format!(
+                    "no answer to `{line}` (is the firmware flashed?)"
+                )));
+            }
+            let mut buf = [0u8; 256];
+            match self.port.read(&mut buf) {
+                Ok(n) => self.pending.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// Run a long command (a demo loop) with a custom timeout.
+    pub fn command_with_timeout(&mut self, line: &str, timeout: Duration) -> Result<String> {
+        let old = std::mem::replace(&mut self.timeout, timeout);
+        let r = self.command(line);
+        self.timeout = old;
+        r
+    }
+
+    fn next_marker_line(&mut self) -> Result<Option<Result<String>>> {
+        while let Some(end) = self.pending.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.pending.drain(..=end).collect();
+            let text = String::from_utf8_lossy(&line);
+            if let Some(r) = parse_marker(&text) {
+                return Ok(Some(r));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Find `#OK ...` or `#ERR ...` in one console line (prompt and escape codes may surround it).
+pub(crate) fn parse_marker(line: &str) -> Option<Result<String>> {
+    if let Some(i) = line.find("#OK") {
+        return Some(Ok(clean(&line[i + 3..])));
+    }
+    line.find("#ERR")
+        .map(|i| Err(Error::Firmware(clean(&line[i + 4..]))))
+}
+
+fn clean(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Encode bytes as lowercase hex.
+pub fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Decode a hex string (whitespace ignored).
+pub fn from_hex(s: &str) -> Result<Vec<u8>> {
+    let digits: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if digits.len() % 2 != 0 {
+        return Err(Error::Firmware(format!("odd-length hex `{s}`")));
+    }
+    digits
+        .chunks(2)
+        .map(|pair| {
+            let txt = std::str::from_utf8(pair).unwrap_or("??");
+            u8::from_str_radix(txt, 16).map_err(|_| Error::Firmware(format!("bad hex `{s}`")))
+        })
+        .collect()
+}
+
+impl Transport for NrfTransport {
+    fn transfer(&mut self, tx: &[u8], rx_len: usize) -> Result<Vec<u8>> {
+        let id = tx.get(2).copied().unwrap_or(0);
+        match self.command(&format!("ah xfer {rx_len} {}", to_hex(tx))) {
+            Ok(hex) => {
+                let bytes = from_hex(&hex)?;
+                if bytes.len() < rx_len {
+                    Err(Error::Timeout { id })
+                } else {
+                    Ok(bytes)
+                }
+            }
+            Err(Error::Firmware(msg)) if msg.starts_with("timeout") => Err(Error::Timeout { id }),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn describe(&self) -> String {
+        format!("{} (nRF54L15 bridge)", self.name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_roundtrip() {
+        let data = [0x00, 0xff, 0x12, 0xab];
+        assert_eq!(to_hex(&data), "00ff12ab");
+        assert_eq!(from_hex("00ff12ab").unwrap(), data);
+        assert_eq!(from_hex("00 FF 12 AB").unwrap(), data);
+        assert!(from_hex("abc").is_err());
+        assert!(from_hex("zz").is_err());
+    }
+
+    #[test]
+    fn finds_markers_around_prompt_noise() {
+        assert_eq!(parse_marker("#OK fffe\r\n").unwrap().unwrap(), "fffe");
+        assert_eq!(
+            parse_marker("\x1b[1;32mah> \x1b[m#OK 01\r")
+                .unwrap()
+                .unwrap(),
+            "01"
+        );
+        assert!(parse_marker("ah> ah xfer 6 ffff").is_none());
+        match parse_marker("#ERR timeout\r\n") {
+            Some(Err(Error::Firmware(m))) => assert_eq!(m, "timeout"),
+            other => panic!("{other:?}"),
+        }
+    }
+}

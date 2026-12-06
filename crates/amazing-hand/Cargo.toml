@@ -1,0 +1,18 @@
+[package]
+name = "amazing-hand"
+description = "Cross-platform driver for the Pollen Robotics / Seeed Studio Amazing Hand"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+feetech = { workspace = true, features = ["std"] }
+# No libudev: keeps Linux builds static-friendly and cross-compilable.
+# Port listing then falls back to scanning /sys/class/tty.
+serialport = { version = "4.7", default-features = false }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+thiserror = "2"

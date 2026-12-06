@@ -1,0 +1,169 @@
+# Amazing Hand gestures: the single source of truth for poses.
+#
+# Values are transcribed from Pollen Robotics' AmazingHand_Demo.py and
+# Amazing_Hand_Demo.ino (main branch, Apache-2.0). The host library reads this
+# file at build time, and tools/gen_gestures.py turns it into
+# firmware/src/gestures_table.h for the nRF54L15 firmware. Edit here, then run
+#   python3 tools/gen_gestures.py
+#
+# Each finger is driven by two servos (M1, M2). A finger entry is
+#   finger = [m1_deg, m2_deg]           or
+#   finger = [m1_deg, m2_deg, speed]    (per-finger speed override)
+# Angles are degrees from the calibrated middle position (MiddlePos in Pollen's
+# scripts). Equal and opposite angles flex the finger, same-sign angles spread it.
+# `speed` is in rad/s, the unit of Pollen's Python demos (MaxSpeed = 7,
+# CloseSpeed = 3). `wait_ms` is the pause after the step.
+#
+# A gesture has either `steps` (same on both hands) or `right` and `left`.
+
+[[gesture]]
+name = "middle"
+description = "All servos at their calibrated middle position"
+steps = [{ index = [0, 0], middle = [0, 0], ring = [0, 0], thumb = [0, 0], speed = 7 }]
+
+[[gesture]]
+name = "open"
+description = "Open hand"
+steps = [{ index = [-35, 35], middle = [-35, 35], ring = [-35, 35], thumb = [-35, 35], speed = 7 }]
+
+[[gesture]]
+name = "close"
+description = "Close hand (thumb slightly faster)"
+steps = [{ index = [90, -90], middle = [90, -90], ring = [90, -90], thumb = [90, -90, 4], speed = 3 }]
+
+[[gesture]]
+name = "open_progressive"
+description = "Open one finger at a time"
+steps = [
+  { index = [-35, 35], speed = 5, wait_ms = 200 },
+  { middle = [-35, 35], speed = 5, wait_ms = 200 },
+  { ring = [-35, 35], speed = 5, wait_ms = 200 },
+  { thumb = [-35, 35], speed = 5 },
+]
+
+[[gesture]]
+name = "spread"
+description = "Spread fingers apart"
+right = [{ index = [4, 90], middle = [-32, 32], ring = [-90, -4], thumb = [-90, -4], speed = 7 }]
+left = [{ index = [-60, 0], middle = [-35, 35], ring = [-4, 90], thumb = [-4, 90], speed = 7 }]
+
+[[gesture]]
+name = "clench"
+description = "Bring fingers together"
+right = [{ index = [-60, 0], middle = [-35, 35], ring = [0, 70], thumb = [-4, 90], speed = 7 }]
+left = [{ index = [0, 60], middle = [-35, 35], ring = [-70, 0], thumb = [-90, -4], speed = 7 }]
+
+[[gesture]]
+name = "index_pointing"
+description = "Point with the index finger"
+steps = [{ index = [-40, 40], middle = [90, -90], ring = [90, -90], thumb = [90, -90], speed = 7 }]
+
+[[gesture]]
+name = "nonono"
+description = "Point, then wag the index finger three times"
+steps = [
+  { index = [-40, 40], middle = [90, -90], ring = [90, -90], thumb = [90, -90], speed = 7, wait_ms = 200 },
+  { index = [-10, 80], speed = 7, wait_ms = 200 },
+  { index = [-80, 10], speed = 7, wait_ms = 200 },
+  { index = [-10, 80], speed = 7, wait_ms = 200 },
+  { index = [-80, 10], speed = 7, wait_ms = 200 },
+  { index = [-10, 80], speed = 7, wait_ms = 200 },
+  { index = [-80, 10], speed = 7 },
+  { index = [-35, 35], speed = 7, wait_ms = 400 },
+]
+
+[[gesture]]
+name = "perfect"
+description = "OK sign"
+right = [{ index = [50, -50], middle = [0, 0], ring = [-20, 20], thumb = [65, 12], speed = 7 }]
+left = [{ index = [50, -50], middle = [0, 0], ring = [-20, 20], thumb = [-12, -65], speed = 7 }]
+
+[[gesture]]
+name = "victory"
+description = "V sign"
+right = [{ index = [-15, 65], middle = [-65, 15], ring = [90, -90], thumb = [90, -90], speed = 7 }]
+left = [{ index = [-65, 15], middle = [-15, 65], ring = [90, -90], thumb = [90, -90], speed = 7 }]
+
+[[gesture]]
+name = "scissors"
+description = "V sign, then snip three times"
+right = [
+  { index = [-15, 65], middle = [-65, 15], ring = [90, -90], thumb = [90, -90], speed = 7, wait_ms = 200 },
+  { index = [-50, 20], middle = [-20, 50], speed = 7, wait_ms = 200 },
+  { index = [-15, 65], middle = [-65, 15], speed = 7, wait_ms = 200 },
+  { index = [-50, 20], middle = [-20, 50], speed = 7, wait_ms = 200 },
+  { index = [-15, 65], middle = [-65, 15], speed = 7, wait_ms = 200 },
+  { index = [-50, 20], middle = [-20, 50], speed = 7, wait_ms = 200 },
+  { index = [-15, 65], middle = [-65, 15], speed = 7 },
+]
+left = [
+  { index = [-65, 15], middle = [-15, 65], ring = [90, -90], thumb = [90, -90], speed = 7, wait_ms = 200 },
+  { index = [-20, 50], middle = [-50, 20], speed = 7, wait_ms = 200 },
+  { index = [-65, 15], middle = [-15, 65], speed = 7, wait_ms = 200 },
+  { index = [-20, 50], middle = [-50, 20], speed = 7, wait_ms = 200 },
+  { index = [-65, 15], middle = [-15, 65], speed = 7, wait_ms = 200 },
+  { index = [-20, 50], middle = [-50, 20], speed = 7, wait_ms = 200 },
+  { index = [-65, 15], middle = [-15, 65], speed = 7 },
+]
+
+[[gesture]]
+name = "pinched"
+description = "Thumb pinch"
+right = [{ index = [90, -90], middle = [90, -90], ring = [90, -90], thumb = [0, -75], speed = 7 }]
+left = [{ index = [90, -90], middle = [90, -90], ring = [90, -90], thumb = [75, 5], speed = 7 }]
+
+[[gesture]]
+name = "middle_finger"
+description = "Middle finger up (Pollen's demo calls it Fuck)"
+right = [{ index = [90, -90], middle = [-35, 35], ring = [90, -90], thumb = [0, -75], speed = 7 }]
+left = [{ index = [90, -90], middle = [-35, 35], ring = [90, -90], thumb = [75, 0], speed = 7 }]
+
+# The demo loop from AmazingHand_Demo.py: gesture, then hold for hold_ms.
+[[demo]]
+gesture = "open"
+hold_ms = 500
+[[demo]]
+gesture = "close"
+hold_ms = 3000
+[[demo]]
+gesture = "open_progressive"
+hold_ms = 500
+[[demo]]
+gesture = "spread"
+hold_ms = 600
+[[demo]]
+gesture = "clench"
+hold_ms = 600
+[[demo]]
+gesture = "open"
+hold_ms = 200
+[[demo]]
+gesture = "index_pointing"
+hold_ms = 400
+[[demo]]
+gesture = "nonono"
+hold_ms = 500
+[[demo]]
+gesture = "open"
+hold_ms = 300
+[[demo]]
+gesture = "perfect"
+hold_ms = 800
+[[demo]]
+gesture = "open"
+hold_ms = 400
+[[demo]]
+gesture = "victory"
+hold_ms = 1000
+[[demo]]
+gesture = "scissors"
+hold_ms = 500
+[[demo]]
+gesture = "open"
+hold_ms = 400
+[[demo]]
+gesture = "pinched"
+hold_ms = 1000
+[[demo]]
+gesture = "middle_finger"
+hold_ms = 800
