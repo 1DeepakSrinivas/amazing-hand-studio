@@ -1,0 +1,155 @@
+# Amazing Hand drivers
+
+Cross-platform drivers for the [Amazing Hand](https://github.com/pollen-robotics/AmazingHand)
+by Pollen Robotics, including the Seeed Studio kit. Two parts:
+
+- **`ahand`**, a command-line tool and Rust library for Windows, Linux and macOS.
+  It replaces the Windows-only Feetech FD tool for setting servo IDs and runs
+  everything Pollen's Python and Arduino examples do: gestures, the demo loop,
+  finger tests and calibration.
+- **Firmware for the Seeed XIAO nRF54L15 (Sense)** on Zephyr RTOS. The board runs
+  the hand on its own (button starts the demo) and also works as a USB bridge,
+  so every `ahand` command can go through it.
+
+Both read the same gesture file, `shared/gestures.toml`, transcribed from
+Pollen's demos.
+
+```
+ PC (Windows / Linux / macOS)                       Amazing Hand
+ ahand ──USB──> Bus Servo Driver Board (USB mode) ──> 8 x SCS0009
+ ahand ──USB──> XIAO nRF54L15 ──D6/D7──> Driver Board (UART mode) ──> 8 x SCS0009
+                (firmware/, `ah` shell)
+```
+
+## Get the binaries
+
+Every push builds `ahand` for:
+
+| OS | Targets |
+| --- | --- |
+| Linux | x86_64 and aarch64, static (musl), no system libraries needed |
+| Windows | x86_64 (`ahand.exe`) |
+| macOS | Apple Silicon and Intel |
+
+Download them from the Actions run or a GitHub release, or build from source:
+
+```
+cargo install --path crates/ahand-cli
+```
+
+Rust 1.75 or newer is enough. No system packages are needed on any OS (the
+serial library is built without libudev on Linux).
+
+On Linux, add yourself to the `dialout` group (`uucp` on Arch) to open serial
+ports without root, then log out and in again.
+
+## Quick start
+
+1. Wire the hand (see [docs/WIRING.md](docs/WIRING.md)) and power the servos.
+2. Find the port:
+   ```
+   ahand ports
+   ```
+   Typical names: `COM5` on Windows, `/dev/ttyUSB0` or `/dev/ttyACM0` on Linux,
+   `/dev/cu.usbserial-*` or `/dev/cu.usbmodem*` on macOS.
+3. Check the servos answer:
+   ```
+   ahand -p COM5 scan
+   ```
+4. Play something:
+   ```
+   ahand -p COM5 pose open
+   ahand -p COM5 demo --loops 1
+   ```
+
+Set `AHAND_PORT` once instead of passing `-p` each time. Add `--via nrf` when
+the PC talks to the XIAO running this firmware instead of to a USB servo
+adapter. Add `--sim` to try any command without hardware.
+
+## Setting servo IDs (replaces Feetech FD)
+
+New servos all ship as ID 1. Connect one servo at a time and give it its ID:
+
+```
+ahand -p COM5 scan --all-bauds        # find it, whatever its baud rate
+ahand -p COM5 set-id 1 2              # ID 1 -> ID 2
+```
+
+Pollen's layout for one hand: index 1/2, middle 3/4, ring 5/6, thumb 7/8.
+For a second hand on the same bus use 11 to 18.
+
+## Calibration
+
+Each finger has two servos. Its middle position needs a small per-servo offset,
+the `MiddlePos` list in Pollen's scripts.
+
+```
+ahand config init right -o hand.toml      # or left / both
+ahand -p COM5 -c hand.toml calibrate      # torque off, place fingers, Enter
+ahand -p COM5 -c hand.toml middle         # check: every finger at its middle
+ahand -p COM5 -c hand.toml finger-test index
+```
+
+`ahand config import-pollen r_hand.toml` converts a config from Pollen's
+AHControl tool. `ahand` reads `./hand.toml` when no `-c` is given.
+
+## Commands and their Pollen equivalents
+
+| `ahand` | Pollen |
+| --- | --- |
+| `set-id`, `set-baud`, `scan`, `info` | Feetech FD (Windows only) |
+| `demo` | `AmazingHand_Demo.py`, `Amazing_Hand_Demo.ino` |
+| `pose <gesture>` | `OpenHand()`, `Victory()`, `Spread()` and friends |
+| `move index -35 35` | `Move_Index(-35, 35, MaxSpeed)` |
+| `finger-test` | `AmazingHand_FingerTest.py` |
+| `middle` | `AmazingHand_Hand_FingerMiddlePos.py`, AHControl `set_zeros` |
+| `calibrate` | AHControl `get_zeros` |
+| `--side left`, `config init both` | `AmazingHand_Demo_Both.py` |
+
+Run `ahand <command> --help` for options.
+
+## Firmware for the XIAO nRF54L15
+
+See [docs/FIRMWARE.md](docs/FIRMWARE.md) for building, flashing and the `ah`
+shell commands. In short:
+
+```
+west init -l .            # this repo is the west manifest
+west update --narrow
+west build -b xiao_nrf54l15/nrf54l15/cpuapp firmware
+west flash
+```
+
+## Repository layout
+
+| Path | What |
+| --- | --- |
+| `crates/feetech` | Feetech SCS/STS protocol, `no_std` |
+| `crates/amazing-hand` | Hand library: bus, config, gestures, simulator |
+| `crates/ahand-cli` | The `ahand` tool |
+| `firmware/` | Zephyr application for the XIAO nRF54L15 |
+| `shared/gestures.toml` | Gestures and the demo sequence |
+| `tools/gen_gestures.py` | Turns the TOML into the firmware's C table |
+| `config/` | Example hand configs |
+| `docs/` | Plan, wiring, firmware notes |
+
+## Tests
+
+```
+cargo test --workspace
+cmake -S firmware/tests/host -B build/host-tests && cmake --build build/host-tests && ctest --test-dir build/host-tests
+python3 tools/gen_gestures.py --check
+```
+
+The firmware's C tests compare its frames byte for byte with the Rust driver.
+
+## Credits
+
+Gestures, servo layout and calibration conventions come from Pollen Robotics'
+[AmazingHand](https://github.com/pollen-robotics/AmazingHand) (Apache-2.0).
+Protocol details were checked against Feetech's SCServo library,
+[Robot-Maker-SAS/FeetechServo](https://github.com/Robot-Maker-SAS/FeetechServo)
+and Pollen's [rustypot](https://github.com/pollen-robotics/rustypot).
+See [NOTICE](NOTICE).
+
+Licensed under Apache-2.0.
