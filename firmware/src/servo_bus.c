@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
- * Servo bus on uart21 (XIAO D6 = TX, D7 = RX), wired to the Seeed Bus Servo
- * Driver Board in UART mode. The board's buffer makes the bus half duplex
- * without echo; set CONFIG_AHAND_BUS_ECHO for adapters that echo TX bytes.
+ * Servo bus on the XIAO's D6 (TX) and D7 (RX): uart21 on the nRF54L15, uart0
+ * on the nRF52840. Wired to the Seeed Bus Servo Driver Board in UART mode
+ * (back pads open, see docs/WIRING.md). Whether that board echoes TX bytes is
+ * not confirmed; set CONFIG_AHAND_BUS_ECHO if `ahand sniff` shows an echo.
  */
 
 #include "servo_bus.h"

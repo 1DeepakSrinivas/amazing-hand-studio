@@ -29,8 +29,10 @@ config AHAND_BUS_TIMEOUT_MS
 config AHAND_BUS_ECHO
 	bool "The bus adapter echoes transmitted bytes"
 	help
-	  The Seeed Bus Servo Driver Board does not echo. Say y for a plain
-	  one-wire adapter where TX and RX are tied together.
+	  Say y when the adapter echoes every transmitted byte back to RX, for
+	  example a plain one-wire adapter with TX and RX tied together. For the
+	  Seeed Bus Servo Driver Board, check with `ahand sniff` first: an exact
+	  copy of the request before the reply means it echoes.
 
 config AHAND_AUTOSTART_DEMO
 	bool "Start the demo loop at boot"

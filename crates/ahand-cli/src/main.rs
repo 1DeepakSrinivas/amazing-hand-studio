@@ -9,7 +9,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use amazing_hand::bus::Bus;
+use amazing_hand::bus::{self, Bus, Outcome, Probe};
 use amazing_hand::config::{Config, FingerName, Side};
 use amazing_hand::gesture::Library;
 use amazing_hand::hand::Hands;
@@ -55,7 +55,8 @@ struct Cli {
     #[arg(long, global = true)]
     model: Option<Model>,
 
-    /// Reply timeout in milliseconds for direct serial links.
+    /// Reply timeout in milliseconds (also the listening window of `scan`,
+    /// `ping` and `sniff`; through the nRF bridge it sets `ah timeout`).
     #[arg(long, default_value_t = 50, global = true)]
     timeout_ms: u64,
 
@@ -87,12 +88,38 @@ enum Cmd {
         /// Last ID to try.
         #[arg(long, default_value_t = 20)]
         to: u8,
-        /// Try every Feetech baud rate (direct links only).
+        /// Try every Feetech baud rate, then go back to the starting one.
+        /// Through the nRF bridge, rates its UART cannot make are skipped.
         #[arg(long)]
         all_bauds: bool,
+        /// Print the raw bytes received for every ID that got any.
+        #[arg(long)]
+        raw: bool,
     },
-    /// PING one servo.
+    /// PING one servo and show the raw bytes sent and received.
     Ping { id: u8 },
+    /// Send one frame and dump every byte that comes back, undecoded.
+    ///
+    /// For a bus where nothing answers: shows whether the adapter echoes,
+    /// whether bytes arrive at all, and what they look like. Default frame is
+    /// a PING to --id.
+    Sniff {
+        /// Servo ID to PING.
+        #[arg(long, default_value_t = 1)]
+        id: u8,
+        /// Send this frame instead (hex, e.g. "ff ff 01 02 01 fb").
+        #[arg(long)]
+        hex: Option<String>,
+        /// How long to listen, in milliseconds (default: --timeout-ms, at least 200).
+        #[arg(long)]
+        window_ms: Option<u64>,
+        /// Send nothing and only listen (direct links only).
+        #[arg(long)]
+        listen: bool,
+        /// Repeat this many times.
+        #[arg(long, default_value_t = 1)]
+        count: u32,
+    },
     /// Show model, firmware and live readings of servos.
     Info {
         /// Servo IDs (default: all in the config).
@@ -319,14 +346,45 @@ fn run(cli: Cli) -> Result<()> {
             from,
             to,
             all_bauds,
-        } => scan(&cli, &mut hands, *from, *to, *all_bauds)?,
+            raw,
+        } => scan(&cli, &mut hands, *from, *to, *all_bauds, *raw)?,
         Cmd::Ping { id } => {
-            if hands.bus().ping(*id)? {
-                println!("servo {id}: present");
-            } else {
-                bail!("servo {id}: no answer");
+            let window = Duration::from_millis(cli.timeout_ms);
+            match hands.bus().probe(*id, window) {
+                Ok(p) => {
+                    println!("sent:     {}", bus::hex(&p.tx));
+                    println!("received: {}", show_rx(&p.rx));
+                    println!("{}", describe_probe(&p));
+                    if !p.answered() {
+                        bail!("servo {id}: no answer");
+                    }
+                }
+                // Transports that cannot sniff fall back to a plain PING.
+                Err(Error::Invalid(_)) => {
+                    if hands.bus().ping(*id)? {
+                        println!("servo {id}: present");
+                    } else {
+                        bail!("servo {id}: no answer");
+                    }
+                }
+                Err(e) => return Err(e.into()),
             }
         }
+        Cmd::Sniff {
+            id,
+            hex,
+            window_ms,
+            listen,
+            count,
+        } => sniff(
+            &cli,
+            &mut hands,
+            *id,
+            hex.as_deref(),
+            *window_ms,
+            *listen,
+            *count,
+        )?,
         Cmd::Info { ids } => {
             for id in ids_or_all(&hands, ids) {
                 let bus = hands.bus();
@@ -467,42 +525,249 @@ fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
-fn scan(cli: &Cli, hands: &mut Hands, from: u8, to: u8, all_bauds: bool) -> Result<()> {
+fn scan(cli: &Cli, hands: &mut Hands, from: u8, to: u8, all_bauds: bool, raw: bool) -> Result<()> {
     if from > to {
         bail!("--from must not be above --to");
     }
+    let window = Duration::from_millis(cli.timeout_ms);
     if !all_bauds {
-        let found = hands.bus().scan(from..=to)?;
-        report_scan(&found);
+        let summary = scan_once(hands.bus(), from, to, window, raw, true)?;
+        report_scan(&summary);
+        hint(&summary, from, to);
         return Ok(());
     }
-    if cli.via != Via::Direct || cli.sim {
-        bail!("--all-bauds needs a direct serial link");
+    if cli.sim {
+        bail!("--all-bauds needs hardware");
     }
-    let port = cli
-        .port
-        .clone()
-        .or_else(|| hands.config().port.clone())
-        .context("no port")?;
+    let start = cli.baud.unwrap_or(hands.config().baudrate);
+    println!("trying every Feetech baud rate, IDs {from} to {to}");
+    let mut any = false;
     for (baud, _) in feetech::model::BAUD_TABLE {
-        let t =
-            SerialTransport::open(&port, baud)?.with_timeout(Duration::from_millis(cli.timeout_ms));
-        let mut bus = Bus::new(Box::new(t)).with_model(hands.bus().model());
-        let found = bus.scan(from..=to)?;
-        if !found.is_empty() {
-            print!("{baud:>8} baud: ");
-            report_scan(&found);
+        if let Err(e) = hands.bus().transport_mut().set_baud(baud) {
+            println!("{baud:>8} baud: skipped ({e})");
+            continue;
         }
+        let summary = scan_once(hands.bus(), from, to, window, raw, false)?;
+        print!("{baud:>8} baud: ");
+        report_scan(&summary);
+        any |= !summary.found.is_empty();
+    }
+    hands.bus().transport_mut().set_baud(start)?;
+    println!("back at {start} baud");
+    if !any {
+        println!(
+            "no servo answered at any rate. If no bytes arrived at all, the board's receive \
+             path is the suspect, not the rate: see docs/BUS-DEBUG.md"
+        );
     }
     Ok(())
 }
 
-fn report_scan(found: &[u8]) {
-    if found.is_empty() {
-        println!("no servos answered");
-    } else {
-        println!("{} servo(s): {:?}", found.len(), found);
+#[derive(Default)]
+struct ScanSummary {
+    found: Vec<(u8, u8)>,
+    garbled: Vec<u8>,
+    echo_only: usize,
+    silent: usize,
+    sniffed: bool,
+}
+
+/// PING `from..=to` once, probing raw bytes when the transport can.
+fn scan_once(
+    bus: &mut Bus,
+    from: u8,
+    to: u8,
+    window: Duration,
+    raw: bool,
+    verbose: bool,
+) -> Result<ScanSummary> {
+    let mut s = ScanSummary::default();
+    for id in from..=to {
+        let p = match bus.probe(id, window) {
+            Ok(p) => p,
+            Err(Error::Invalid(_)) => {
+                // No raw capture on this transport: plain ping.
+                if bus.ping(id).unwrap_or(false) {
+                    s.found.push((id, 0));
+                } else {
+                    s.silent += 1;
+                }
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        s.sniffed = true;
+        match &p.outcome {
+            Outcome::Silent => s.silent += 1,
+            Outcome::EchoOnly => s.echo_only += 1,
+            Outcome::Answered { error, .. } => s.found.push((id, *error)),
+            Outcome::Garbled => s.garbled.push(id),
+        }
+        let show = match p.outcome {
+            Outcome::Silent | Outcome::EchoOnly => raw && !p.rx.is_empty(),
+            _ => verbose || raw,
+        };
+        if show {
+            println!("  {}", describe_probe(&p));
+            if raw || p.outcome == Outcome::Garbled {
+                println!("      received: {}", show_rx(&p.rx));
+            }
+        }
     }
+    Ok(s)
+}
+
+fn report_scan(s: &ScanSummary) {
+    if s.found.is_empty() {
+        print!("no servos answered");
+    } else {
+        let ids: Vec<u8> = s.found.iter().map(|f| f.0).collect();
+        print!("{} servo(s): {:?}", ids.len(), ids);
+    }
+    if s.sniffed {
+        let mut notes = Vec::new();
+        if !s.garbled.is_empty() {
+            notes.push(format!("garbled at {:?}", s.garbled));
+        }
+        if s.echo_only > 0 {
+            notes.push(format!("{} echo only", s.echo_only));
+        }
+        notes.push(format!("{} silent", s.silent));
+        print!(" ({})", notes.join(", "));
+    }
+    println!();
+}
+
+/// One plain-language line on what a scan's pattern most likely means.
+fn hint(s: &ScanSummary, from: u8, to: u8) {
+    let tried = usize::from(to - from) + 1;
+    if !s.sniffed {
+        return;
+    }
+    if s.found.iter().any(|f| f.1 & 0x01 != 0) {
+        println!("hint: bit 0 of the status byte is the input-voltage alarm; check the supply (SCS0009: 4.0 to 7.4 V).");
+    }
+    if s.garbled.len() == 1 && s.found.is_empty() {
+        println!(
+            "hint: only ID {} gave garbage. Several servos probably share that ID and answer at once. \
+             Connect one servo, give it its own ID with `ahand set-id`, repeat.",
+            s.garbled[0]
+        );
+    } else if s.garbled.len() > 1 {
+        println!("hint: garbage at several IDs usually means the wrong baud rate or a noisy line. Try --all-bauds.");
+    } else if s.echo_only == tried {
+        println!("hint: the adapter echoes every request, so the line works, but no servo answered. Check servo power, the cable and the ID/baud the servo really has.");
+    } else if s.found.is_empty() && s.silent == tried {
+        println!("hint: not one byte came back, not even an echo. Check the board mode (jumper and back pads) and the RX wiring: see docs/BUS-DEBUG.md.");
+    }
+}
+
+fn describe_probe(p: &Probe) -> String {
+    let echo = if p.echo {
+        ", after an echo of the request"
+    } else {
+        ""
+    };
+    match &p.outcome {
+        Outcome::Silent => format!("id {:>3}: silent (no bytes)", p.id),
+        Outcome::EchoOnly => format!("id {:>3}: echo only, no servo reply", p.id),
+        Outcome::Answered { error, extra } => format!(
+            "id {:>3}: answered{echo}, status 0x{error:02x}{}{}",
+            p.id,
+            status_flags(*error),
+            if *extra {
+                ", with extra bytes (collision or noise?)"
+            } else {
+                ""
+            }
+        ),
+        Outcome::Garbled => {
+            let others: Vec<u8> = p.frames.iter().map(|f| f.0).collect();
+            if others.is_empty() {
+                format!(
+                    "id {:>3}: garbled, {} byte(s) that are not a valid reply{echo}",
+                    p.id,
+                    p.rx.len()
+                )
+            } else {
+                format!(
+                    "id {:>3}: reply frames from other IDs {others:?}{echo}",
+                    p.id
+                )
+            }
+        }
+    }
+}
+
+/// Names of the set bits in a Feetech status byte.
+fn status_flags(error: u8) -> String {
+    const NAMES: [&str; 6] = [
+        "voltage",
+        "angle sensor",
+        "overheat",
+        "overcurrent",
+        "bit 4",
+        "overload",
+    ];
+    let set: Vec<&str> = (0..6)
+        .filter(|b| error & (1 << b) != 0)
+        .map(|b| NAMES[b as usize])
+        .collect();
+    if set.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", set.join(", "))
+    }
+}
+
+fn show_rx(rx: &[u8]) -> String {
+    if rx.is_empty() {
+        "(nothing)".into()
+    } else {
+        format!("{} ({} bytes)", bus::hex(rx), rx.len())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sniff(
+    cli: &Cli,
+    hands: &mut Hands,
+    id: u8,
+    hex: Option<&str>,
+    window_ms: Option<u64>,
+    listen: bool,
+    count: u32,
+) -> Result<()> {
+    let window = Duration::from_millis(window_ms.unwrap_or(cli.timeout_ms.max(200)));
+    let tx = match (listen, hex) {
+        (true, _) => Vec::new(),
+        (false, Some(h)) => transport::from_hex(h)?,
+        (false, None) => {
+            let mut f = [0u8; 8];
+            let n = feetech::packet::encode(id, feetech::packet::Instruction::Ping, &[], &mut f)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            f[..n].to_vec()
+        }
+    };
+    let target = tx.get(2).copied().unwrap_or(id);
+    for i in 0..count.max(1) {
+        let t0 = std::time::Instant::now();
+        let rx = hands.bus().transport_mut().sniff(&tx, window)?;
+        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+        if count > 1 {
+            println!("#{}", i + 1);
+        }
+        if tx.is_empty() {
+            println!("listened {ms:.0} ms");
+        } else {
+            println!("sent:     {}", bus::hex(&tx));
+        }
+        println!("received: {} in {ms:.0} ms", show_rx(&rx));
+        if !tx.is_empty() {
+            println!("{}", describe_probe(&Probe::classify(target, &tx, &rx)));
+        }
+    }
+    Ok(())
 }
 
 fn calibrate(cli: &Cli, hands: &mut Hands, output: Option<PathBuf>, no_wait: bool) -> Result<()> {
