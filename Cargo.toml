@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = ["crates/feetech", "crates/amazing-hand", "crates/ahand-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "Apache-2.0"
+authors = ["Deepak Govindarajan"]
+repository = "https://github.com/1DeepakSrinivas/amazing-hand"
+
+[workspace.dependencies]
+feetech = { path = "crates/feetech", version = "0.1.0" }
+amazing-hand = { path = "crates/amazing-hand", version = "0.1.0" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

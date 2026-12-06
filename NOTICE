@@ -1,0 +1,22 @@
+Amazing Hand drivers
+Copyright 2026 Deepak Govindarajan
+
+This project is licensed under the Apache License, Version 2.0.
+
+It builds on the following work:
+
+- AmazingHand by Pollen Robotics (Apache-2.0)
+  https://github.com/pollen-robotics/AmazingHand
+  Gesture angles, speeds and the demo sequence in shared/gestures.toml, the
+  finger and servo ID layout, and the calibration conventions.
+
+- rustypot by Pollen Robotics (Apache-2.0)
+  https://github.com/pollen-robotics/rustypot
+  Reference for SCS0009 and STS3215 register maps and unit conversions.
+
+- FeetechServo by Robot Maker SAS
+  https://github.com/Robot-Maker-SAS/FeetechServo
+  Reference for the Feetech protocol, instruction set and baud-rate codes.
+  No code was copied.
+
+- Zephyr RTOS (Apache-2.0), used by the firmware.

@@ -1,0 +1,15 @@
+[package]
+name = "feetech"
+description = "no_std encoder/decoder for the Feetech SCS/STS bus-servo protocol (SCS0009, STS3215)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+std = []
+
+[dependencies]
