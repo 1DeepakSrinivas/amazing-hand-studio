@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: Apache-2.0
+
+menu "Amazing Hand"
+
+config AHAND_HANDS
+	int "Number of hands on the servo bus at boot"
+	range 1 2
+	default 1
+	help
+	  One hand uses servo IDs 1..8. Two hands use 1..8 (right) and
+	  11..18 (left). Change at run time with `ah hands`.
+
+config AHAND_DEFAULT_SIDE_LEFT
+	bool "A single hand is a left hand"
+	help
+	  Pick the left-hand variants of the gestures by default.
+
+config AHAND_DEFAULT_MODEL_STS3215
+	bool "Servos are STS3215 (Amazing Hand Enhanced build)"
+	help
+	  The original Amazing Hand uses SCS0009 servos. Say y for the
+	  STS3215 build. Change at run time with `ah model`.
+
+config AHAND_BUS_TIMEOUT_MS
+	int "Servo reply timeout (ms)"
+	default 20
+	range 1 5000
+
+config AHAND_BUS_ECHO
+	bool "The bus adapter echoes transmitted bytes"
+	help
+	  The Seeed Bus Servo Driver Board does not echo. Say y for a plain
+	  one-wire adapter where TX and RX are tied together.
+
+config AHAND_AUTOSTART_DEMO
+	bool "Start the demo loop at boot"
+	help
+	  Useful when the board runs the hand without a computer.
+
+module = AHAND
+module-str = Amazing Hand
+source "subsys/logging/Kconfig.template.log_config"
+
+endmenu
+
+source "Kconfig.zephyr"

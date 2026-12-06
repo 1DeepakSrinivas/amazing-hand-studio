@@ -1,0 +1,18 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * Seeed XIAO nRF54L15 / nRF54L15 Sense on the Seeed Bus Servo Driver Board.
+ *
+ * Servo bus: uart21, D6 = P2.08 = TX, D7 = P2.07 = RX, 1 Mbaud
+ * (the SCS0009 factory default). The USB console stays on uart20.
+ */
+
+/ {
+	aliases {
+		servo-uart = &uart21;
+	};
+};
+
+&uart21 {
+	status = "okay";
+	current-speed = <1000000>;
+};

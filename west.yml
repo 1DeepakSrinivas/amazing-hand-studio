@@ -1,0 +1,23 @@
+# West manifest for the nRF54L15 firmware.
+#
+# The repository itself is the manifest ("T2 star topology"): `west init -l .`
+# pulls a pinned Zephyr plus only the modules this firmware needs, so a fresh
+# checkout stays small and CI caches stay cheap.
+manifest:
+  self:
+    path: amazing-hand
+
+  remotes:
+    - name: zephyrproject-rtos
+      url-base: https://github.com/zephyrproject-rtos
+
+  projects:
+    - name: zephyr
+      remote: zephyrproject-rtos
+      revision: v4.4.2
+      import:
+        # Only the modules the nRF54L15 build needs.
+        name-allowlist:
+          - cmsis
+          - cmsis_6
+          - hal_nordic
