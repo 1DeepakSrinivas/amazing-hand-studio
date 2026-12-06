@@ -69,6 +69,23 @@ If the chip refuses to be programmed because of flash protection, Seeed's
 getting-started page for the XIAO nRF54L15 describes the recovery step. That
 step erases the chip.
 
+## XIAO nRF52840 (Sense)
+
+The same firmware builds for the Seeed XIAO nRF52840 and nRF52840 Sense
+(`xiao_ble/nrf52840` and `xiao_ble/nrf52840/sense`). The servo bus is `uart0`
+on D6 (TX) and D7 (RX), and the shell runs on the board's USB port (CDC ACM).
+There is no user button on this board; the LED works as before. Calibration is
+kept in flash with NVS.
+
+```
+BOARD=xiao_ble/nrf52840/sense scripts/build.sh
+BOARD=xiao_ble/nrf52840/sense scripts/flash.sh
+```
+
+`flash.sh` copies `zephyr.uf2` to the bootloader drive, so double-tap the reset
+button first. This replaces whatever firmware the board has, such as
+CircuitPython or Arduino sketches.
+
 ## Use the shell
 
 Open the serial port at 115200 baud with any terminal (PuTTY, `screen`, `tio`,

@@ -26,7 +26,38 @@ pub trait Transport: Send {
 
     /// Short human-readable description (port name, "simulator", ...).
     fn describe(&self) -> String;
+
+    /// Send `tx` (may be empty) and return every byte that arrives, raw.
+    ///
+    /// Unlike [`Transport::transfer`] nothing is assumed about the reply: the
+    /// read stops when `window` has passed, or, once bytes have started to
+    /// arrive after a non-empty `tx`, when the line has been quiet for
+    /// [`SNIFF_IDLE`]. Echoed request bytes, overlapping replies from servos
+    /// that share an ID, and noise at the wrong baud rate all come back as they
+    /// are, which is what `ahand sniff` and `ahand scan` show when debugging a
+    /// bus that does not answer.
+    fn sniff(&mut self, tx: &[u8], window: Duration) -> Result<Vec<u8>> {
+        let _ = (tx, window);
+        Err(Error::Invalid(format!(
+            "{} cannot capture raw bytes",
+            self.describe()
+        )))
+    }
+
+    /// Change the servo bus baud rate without closing the link.
+    fn set_baud(&mut self, baud: u32) -> Result<()> {
+        Err(Error::Invalid(format!(
+            "{} cannot change the bus baud rate to {baud}",
+            self.describe()
+        )))
+    }
 }
+
+/// Quiet time that ends a [`Transport::sniff`] once bytes have arrived.
+///
+/// Long enough for USB adapters that hold bytes back for up to 16 ms (FTDI's
+/// default latency timer), short enough that a scan does not crawl.
+pub const SNIFF_IDLE: Duration = Duration::from_millis(20);
 
 /// Default time to wait for a servo reply over a direct serial link.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(50);
@@ -89,12 +120,6 @@ impl SerialTransport {
         self
     }
 
-    /// Change the baud rate of the open port (used by `scan --all-bauds`).
-    pub fn set_baud(&mut self, baud: u32) -> Result<()> {
-        self.port.set_baud_rate(baud)?;
-        Ok(())
-    }
-
     fn read_n(&mut self, n: usize, deadline: Instant) -> Result<Option<Vec<u8>>> {
         let mut buf = vec![0u8; n];
         let mut got = 0;
@@ -137,6 +162,45 @@ impl Transport for SerialTransport {
     fn describe(&self) -> String {
         self.name.clone()
     }
+
+    fn sniff(&mut self, tx: &[u8], window: Duration) -> Result<Vec<u8>> {
+        self.port.clear(serialport::ClearBuffer::Input)?;
+        if !tx.is_empty() {
+            self.port.write_all(tx)?;
+            self.port.flush()?;
+        }
+        let deadline = Instant::now() + window;
+        let mut out = Vec::new();
+        let mut last: Option<Instant> = None;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            if let Some(t) = last {
+                if !tx.is_empty() && now.duration_since(t) >= SNIFF_IDLE {
+                    break;
+                }
+            }
+            let mut buf = [0u8; 256];
+            match self.port.read(&mut buf) {
+                Ok(0) => {}
+                Ok(n) => {
+                    out.extend_from_slice(&buf[..n]);
+                    last = Some(Instant::now());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(out)
+    }
+
+    fn set_baud(&mut self, baud: u32) -> Result<()> {
+        self.port.set_baud_rate(baud)?;
+        Ok(())
+    }
 }
 
 /// Talks to servos through the nRF54L15 firmware over its USB console.
@@ -150,7 +214,15 @@ pub struct NrfTransport {
     name: String,
     timeout: Duration,
     pending: Vec<u8>,
+    /// Servo reply timeout last set in the firmware with `ah timeout`.
+    bus_timeout_ms: Option<u64>,
 }
+
+/// Most bytes [`NrfTransport::sniff`] asks `ah xfer` for.
+///
+/// Firmware built before `debug/servo-bus-cloud` prints at most 63 bytes on
+/// one `#OK` line, so ask for no more; an echo plus a ping reply is 12.
+pub const NRF_SNIFF_MAX: usize = 63;
 
 /// Console baud rate of the XIAO nRF54L15 (set in the board's devicetree).
 pub const NRF_CONSOLE_BAUD: u32 = 115_200;
@@ -166,6 +238,7 @@ impl NrfTransport {
             name: port.to_string(),
             timeout: Duration::from_millis(500),
             pending: Vec::new(),
+            bus_timeout_ms: None,
         };
         // Wake the shell and make sure the firmware is there.
         t.command("ah version")?;
@@ -273,7 +346,30 @@ impl Transport for NrfTransport {
     }
 
     fn describe(&self) -> String {
-        format!("{} (nRF54L15 bridge)", self.name)
+        format!("{} (nRF bridge)", self.name)
+    }
+
+    /// Uses `ah xfer` with the largest reply length, so the firmware returns
+    /// whatever reached its servo UART before its reply timeout (`ah timeout`,
+    /// set here to `window`). The firmware cannot listen without sending.
+    fn sniff(&mut self, tx: &[u8], window: Duration) -> Result<Vec<u8>> {
+        if tx.is_empty() {
+            return Err(Error::Invalid(
+                "the nRF firmware can only capture bytes after sending a frame".into(),
+            ));
+        }
+        let ms = window.as_millis().clamp(1, 5000) as u64;
+        if self.bus_timeout_ms != Some(ms) {
+            self.command(&format!("ah timeout {ms}"))?;
+            self.bus_timeout_ms = Some(ms);
+        }
+        let line = format!("ah xfer {NRF_SNIFF_MAX} {}", to_hex(tx));
+        let hex = self.command_with_timeout(&line, window + Duration::from_millis(500))?;
+        from_hex(&hex)
+    }
+
+    fn set_baud(&mut self, baud: u32) -> Result<()> {
+        self.command(&format!("ah baud {baud}")).map(|_| ())
     }
 }
 

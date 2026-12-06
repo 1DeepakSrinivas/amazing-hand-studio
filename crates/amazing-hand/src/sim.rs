@@ -374,6 +374,18 @@ impl Transport for SimBus {
     fn describe(&self) -> String {
         "simulator".into()
     }
+
+    fn sniff(&mut self, tx: &[u8], _window: std::time::Duration) -> Result<Vec<u8>> {
+        if tx.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.log.lock().expect("sim log").push(tx.to_vec());
+        Ok(self.handle(tx))
+    }
+
+    fn set_baud(&mut self, _baud: u32) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]

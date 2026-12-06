@@ -94,7 +94,10 @@ static int hexval(char c)
 static void print_hex_line(const struct shell *sh, const char *prefix, const uint8_t *b, size_t n)
 {
 	static const char digits[] = "0123456789abcdef";
-	char line[2 * 64 + 1];
+	/* Room for a whole frame: `ah xfer` replies (sync reads) can exceed
+	 * 64 bytes, and a shorter line silently cut them. Static to spare the
+	 * shell stack; only the shell thread prints. */
+	static char line[2 * FT_MAX_FRAME + 1];
 	size_t k = 0;
 
 	for (size_t i = 0; i < n && k + 2 < sizeof(line); i++) {
@@ -238,23 +241,39 @@ static int cmd_scan(const struct shell *sh, size_t argc, char **argv)
 {
 	long from = 1, to = 30;
 	char list[4 * 64] = "";
-	size_t len = 0;
-	int found = 0;
+	char bad[4 * 32] = "";
+	size_t len = 0, blen = 0;
+	int found = 0, garbled = 0;
 
 	if ((argc > 1 && !parse_long(argv[1], 0, FT_MAX_ID, &from)) ||
 	    (argc > 2 && !parse_long(argv[2], 0, FT_MAX_ID, &to)) || from > to) {
 		return FAIL(sh, "usage: ah scan [from] [to]");
 	}
 	for (long id = from; id <= to; id++) {
-		if (servo_ping((uint8_t)id) == 0) {
+		int r = servo_ping((uint8_t)id);
+
+		if (r == 0) {
 			found++;
 			if (len + 5 < sizeof(list)) {
 				len += snprintk(list + len, sizeof(list) - len, "%s%ld",
 						found > 1 ? "," : "", id);
 			}
+		} else if (r != -ETIMEDOUT) {
+			/* Bytes came back but not a valid reply: servos sharing
+			 * the ID, the wrong baud rate or noise. Say so instead of
+			 * reporting the ID as empty. */
+			garbled++;
+			if (blen + 5 < sizeof(bad)) {
+				blen += snprintk(bad + blen, sizeof(bad) - blen, "%s%ld",
+						 garbled > 1 ? "," : "", id);
+			}
 		}
 	}
-	OK(sh, "%d servo(s): %s", found, list);
+	if (garbled) {
+		OK(sh, "%d servo(s): %s garbled: %s", found, list, bad);
+	} else {
+		OK(sh, "%d servo(s): %s", found, list);
+	}
 	return 0;
 }
 

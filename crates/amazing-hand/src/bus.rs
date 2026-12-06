@@ -4,6 +4,8 @@ use feetech::model::{self, reg};
 use feetech::packet::{self, Instruction, BROADCAST_ID};
 use feetech::Model;
 
+use std::time::Duration;
+
 use crate::transport::Transport;
 use crate::{Error, Result};
 
@@ -37,6 +39,115 @@ pub struct ServoState {
     pub temperature: u8,
     /// True while moving.
     pub moving: bool,
+}
+
+/// What came back when one ID was pinged, read from the raw bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Nothing at all arrived.
+    Silent,
+    /// Only the request itself came back: the adapter echoes and no servo answered.
+    EchoOnly,
+    /// A valid status packet from this ID arrived. `error` is its status byte
+    /// (0 = no fault; bit 0 is the input-voltage alarm).
+    Answered {
+        /// Servo status byte.
+        error: u8,
+        /// Bytes that came with the reply but are not part of it (collisions, noise).
+        extra: bool,
+    },
+    /// Bytes arrived but hold no valid reply from this ID: wrong baud rate,
+    /// several servos sharing the ID and talking over each other, or noise.
+    Garbled,
+}
+
+/// One PING and everything the transport saw in response (see [`Bus::probe`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Probe {
+    /// ID that was pinged.
+    pub id: u8,
+    /// Request bytes sent.
+    pub tx: Vec<u8>,
+    /// Every byte received, unfiltered.
+    pub rx: Vec<u8>,
+    /// The received bytes start with an exact copy of the request.
+    pub echo: bool,
+    /// Valid status packets found after any echo: (id, status byte, params).
+    pub frames: Vec<(u8, u8, Vec<u8>)>,
+    /// What it adds up to.
+    pub outcome: Outcome,
+}
+
+impl Probe {
+    /// Classify the raw bytes `rx` received after sending `tx` to `id`.
+    pub fn classify(id: u8, tx: &[u8], rx: &[u8]) -> Self {
+        // The echo may follow a glitch byte or two from the line turning
+        // around (0x00 or 0xFF); allow that before calling it an echo.
+        let echo_at = if tx.is_empty() {
+            None
+        } else {
+            (0..=rx.len().min(2)).find(|&p| {
+                rx[p..].starts_with(tx) && rx[..p].iter().all(|b| *b == 0x00 || *b == 0xFF)
+            })
+        };
+        let echo = echo_at.is_some();
+        let mut noise = matches!(echo_at, Some(p) if p > 0);
+        let mut rest = match echo_at {
+            Some(p) => &rx[p + tx.len()..],
+            None => rx,
+        };
+        let mut frames = Vec::new();
+        while !rest.is_empty() {
+            match packet::decode_status(rest) {
+                Ok((st, used)) => {
+                    // decode_status skips leading junk; count it as noise.
+                    if rest[..used].len() > packet::MIN_FRAME_LEN + st.params.len() {
+                        noise = true;
+                    }
+                    frames.push((st.id, st.error, st.params.to_vec()));
+                    rest = &rest[used..];
+                }
+                Err(_) => {
+                    noise = true;
+                    break;
+                }
+            }
+        }
+        let outcome = if rx.is_empty() {
+            Outcome::Silent
+        } else if echo && frames.is_empty() && !noise {
+            Outcome::EchoOnly
+        } else if let Some((_, error, _)) = frames.iter().find(|f| f.0 == id) {
+            Outcome::Answered {
+                error: *error,
+                extra: noise || frames.len() > 1,
+            }
+        } else {
+            Outcome::Garbled
+        };
+        Probe {
+            id,
+            tx: tx.to_vec(),
+            rx: rx.to_vec(),
+            echo,
+            frames,
+            outcome,
+        }
+    }
+
+    /// True if a servo with this ID answered (with or without alarm flags).
+    pub fn answered(&self) -> bool {
+        matches!(self.outcome, Outcome::Answered { .. })
+    }
+}
+
+/// Bytes as space-separated hex, `ff ff 01 02 01 fb`.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// A servo bus: one transport plus the servo model on it.
@@ -100,14 +211,31 @@ impl Bus {
     }
 
     /// PING a servo. Returns `Ok(true)` if it answered, `Ok(false)` on timeout.
+    ///
+    /// A reply with alarm bits set (for example the input-voltage alarm) still
+    /// means a servo is there, so it counts as an answer. An undecodable reply
+    /// is an error; [`Bus::probe`] shows its bytes.
     pub fn ping(&mut self, id: u8) -> Result<bool> {
         let n = packet::encode(id, Instruction::Ping, &[], &mut self.buf)
             .map_err(|source| Error::Protocol { id, source })?;
         match self.exchange(id, n, packet::MIN_FRAME_LEN, 0) {
-            Ok(_) => Ok(true),
+            Ok(_) | Err(Error::ServoFault { .. }) => Ok(true),
             Err(Error::Timeout { .. }) => Ok(false),
             Err(e) => Err(e),
         }
+    }
+
+    /// PING `id` and keep every byte that comes back for up to `window`.
+    ///
+    /// For debugging a bus that does not answer: the result tells silence,
+    /// an adapter echo, a clean reply and garbage apart, and keeps the raw
+    /// bytes. Needs a transport that supports [`Transport::sniff`].
+    pub fn probe(&mut self, id: u8, window: Duration) -> Result<Probe> {
+        let n = packet::encode(id, Instruction::Ping, &[], &mut self.buf)
+            .map_err(|source| Error::Protocol { id, source })?;
+        let tx = self.buf[..n].to_vec();
+        let rx = self.transport.sniff(&tx, window)?;
+        Ok(Probe::classify(id, &tx, &rx))
     }
 
     /// READ `len` bytes from `addr`.
@@ -427,11 +555,17 @@ impl Bus {
     }
 
     /// PING every ID in `ids` and return those that answered.
+    ///
+    /// A garbled reply at one ID (two servos sharing it, noise, the wrong baud
+    /// rate) is skipped rather than ending the scan; use [`Bus::probe`] to see
+    /// it. Only serial and I/O failures stop the scan.
     pub fn scan(&mut self, ids: impl IntoIterator<Item = u8>) -> Result<Vec<u8>> {
         let mut found = Vec::new();
         for id in ids {
-            if self.ping(id)? {
-                found.push(id);
+            match self.ping(id) {
+                Ok(true) => found.push(id),
+                Ok(false) | Err(Error::Protocol { .. }) => {}
+                Err(e) => return Err(e),
             }
         }
         Ok(found)
@@ -606,5 +740,120 @@ mod tests {
             4
         );
         assert!(bus.change_baud(1, 1234).is_err());
+    }
+
+    const PING1: [u8; 6] = [0xFF, 0xFF, 0x01, 0x02, 0x01, 0xFB];
+    /// Status reply of servo 1 to a PING, no fault.
+    const PONG1: [u8; 6] = [0xFF, 0xFF, 0x01, 0x02, 0x00, 0xFC];
+
+    #[test]
+    fn probe_classifies_silence_echo_and_reply() {
+        assert_eq!(Probe::classify(1, &PING1, &[]).outcome, Outcome::Silent);
+        let echo = Probe::classify(1, &PING1, &PING1);
+        assert!(echo.echo);
+        assert_eq!(echo.outcome, Outcome::EchoOnly);
+        let clean = Probe::classify(1, &PING1, &PONG1);
+        assert!(!clean.echo);
+        assert_eq!(
+            clean.outcome,
+            Outcome::Answered {
+                error: 0,
+                extra: false
+            }
+        );
+        let both: Vec<u8> = PING1.iter().chain(PONG1.iter()).copied().collect();
+        let p = Probe::classify(1, &PING1, &both);
+        assert!(p.echo);
+        assert_eq!(
+            p.outcome,
+            Outcome::Answered {
+                error: 0,
+                extra: false
+            }
+        );
+    }
+
+    #[test]
+    fn probe_finds_echo_after_a_glitch_byte() {
+        // A 0x00 from the line turning around must not hide the echo, or the
+        // echoed PING reads as a reply with the voltage alarm (status = 0x01).
+        let mut rx = vec![0x00];
+        rx.extend_from_slice(&PING1);
+        let p = Probe::classify(1, &PING1, &rx);
+        assert!(p.echo);
+        assert_ne!(
+            p.outcome,
+            Outcome::Answered {
+                error: 1,
+                extra: false
+            }
+        );
+    }
+
+    #[test]
+    fn probe_reports_garbage_and_collisions() {
+        // Two servos with ID 1 talking at once: bytes, but no valid frame.
+        let collided = [0xFF, 0xFF, 0x01, 0x02, 0x00, 0xFC & 0x7E, 0x3F, 0x80];
+        assert_eq!(
+            Probe::classify(1, &PING1, &collided).outcome,
+            Outcome::Garbled
+        );
+        // Wrong baud rate: no header at all.
+        assert_eq!(
+            Probe::classify(1, &PING1, &[0x80, 0x00, 0xF8, 0x00]).outcome,
+            Outcome::Garbled
+        );
+        // A valid frame from another ID is not an answer from this one.
+        let other = [0xFF, 0xFF, 0x02, 0x02, 0x00, 0xFB];
+        let p = Probe::classify(1, &PING1, &other);
+        assert_eq!(p.outcome, Outcome::Garbled);
+        assert_eq!(p.frames[0].0, 2);
+        // A clean reply followed by noise is still an answer, flagged.
+        let mut noisy = PONG1.to_vec();
+        noisy.extend_from_slice(&[0x12, 0x34]);
+        assert_eq!(
+            Probe::classify(1, &PING1, &noisy).outcome,
+            Outcome::Answered {
+                error: 0,
+                extra: true
+            }
+        );
+    }
+
+    /// Replays fixed raw bytes per ID, like real hardware would.
+    struct Canned(std::collections::HashMap<u8, Vec<u8>>);
+
+    impl Transport for Canned {
+        fn transfer(&mut self, tx: &[u8], rx_len: usize) -> Result<Vec<u8>> {
+            let id = tx[2];
+            match self.0.get(&id) {
+                Some(b) if b.len() >= rx_len => Ok(b[..rx_len].to_vec()),
+                _ if rx_len == 0 => Ok(Vec::new()),
+                _ => Err(Error::Timeout { id }),
+            }
+        }
+        fn describe(&self) -> String {
+            "canned".into()
+        }
+        fn sniff(&mut self, tx: &[u8], _window: Duration) -> Result<Vec<u8>> {
+            Ok(self.0.get(&tx[2]).cloned().unwrap_or_default())
+        }
+    }
+
+    #[test]
+    fn scan_skips_garbage_and_counts_alarmed_servos() {
+        let mut replies = std::collections::HashMap::new();
+        // ID 1: garbage (several servos sharing it).
+        replies.insert(1, vec![0xFF, 0xFF, 0x01, 0x02, 0x7C, 0x00]);
+        // ID 3: a real reply with the input-voltage alarm set.
+        replies.insert(3, vec![0xFF, 0xFF, 0x03, 0x02, 0x01, 0xF9]);
+        // ID 5: clean.
+        replies.insert(5, vec![0xFF, 0xFF, 0x05, 0x02, 0x00, 0xF8]);
+        let mut bus = Bus::new(Box::new(Canned(replies)));
+        // Before: the garbage at ID 1 ended the scan with an error, and the
+        // alarm at ID 3 did too.
+        assert_eq!(bus.scan(0..=6).unwrap(), vec![3, 5]);
+        assert!(bus.probe(1, Duration::from_millis(1)).unwrap().outcome == Outcome::Garbled);
+        assert!(bus.ping(3).unwrap());
     }
 }

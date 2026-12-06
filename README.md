@@ -71,6 +71,8 @@ ports without root, then log out and in again.
    ```
    ahand -p COM5 scan
    ```
+   If nothing answers, `ahand -p COM5 sniff` shows the raw bytes on the bus,
+   and [docs/BUS-DEBUG.md](docs/BUS-DEBUG.md) walks through the bench checks.
 4. Play something:
    ```
    ahand -p COM5 pose open

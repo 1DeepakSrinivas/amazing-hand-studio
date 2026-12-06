@@ -132,3 +132,40 @@ fn set_middle_needs_sts() {
         .failure()
         .stderr(contains("cannot store a middle offset"));
 }
+
+#[test]
+fn ping_shows_raw_bytes() {
+    ahand()
+        .args(["--sim", "ping", "1"])
+        .assert()
+        .success()
+        .stdout(contains("sent:     ff ff 01 02 01 fb"))
+        .stdout(contains("answered, status 0x00"));
+}
+
+#[test]
+fn ping_of_missing_servo_fails_and_says_silent() {
+    ahand()
+        .args(["--sim", "ping", "40"])
+        .assert()
+        .failure()
+        .stdout(contains("silent"));
+}
+
+#[test]
+fn sniff_dumps_reply() {
+    ahand()
+        .args(["--sim", "sniff", "--id", "2"])
+        .assert()
+        .success()
+        .stdout(contains("received: ff ff 02 02 00 fb (6 bytes)"));
+}
+
+#[test]
+fn scan_reports_silent_count() {
+    ahand()
+        .args(["--sim", "scan", "--to", "10"])
+        .assert()
+        .success()
+        .stdout(contains("8 servo(s): [1, 2, 3, 4, 5, 6, 7, 8] (3 silent)"));
+}
