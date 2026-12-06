@@ -115,3 +115,26 @@ it is Zephyr's native language and keeps the build to `west build`.
 - Right hand, left hand or both, and the IDs actually set.
 - Calibrated middle offsets (`ahand calibrate` or `ah calib capture`).
 - Whether any servo was mounted reversed (`invert`).
+
+## Desktop app (Amazing Hand Studio)
+
+Added later at the owner's request: a desktop GUI so the hand does not have to
+be driven from the command line, plus a live 3D view built from the servo
+readings. It lives in `crates/ahand-studio` and uses egui (eframe, glow
+renderer) on top of the `amazing-hand` crate. Stack choice, pages and what
+is untested without hardware are in [STUDIO.md](STUDIO.md).
+
+Library additions it needed, all covered by tests:
+
+- `SimBus::with_motion`: simulated servos travel at the commanded speed and
+  report `MOVING` and present speed, so the view animates in the simulator.
+- `FingerConfig::angle_from_servo` and `FingerPose`: servo position back to
+  gesture angles, and the curl/sideways split of the two motors.
+- `Hands::move_fingers`, `play_step`, `set_config`: one-frame multi-finger
+  moves for the sliders, step-by-step gestures so Stop works mid-gesture, and
+  config edits without reconnecting.
+
+Checked against Seeed's Amazing Hand wiki and the Bus Servo Driver Board wiki:
+8 x SCS0009, right hand IDs 1 to 8 (index 1-2, middle 3-4, ring 5-6, thumb
+7-8), 1,000,000 baud, 5 V / 2 A from the board's DC jack. The defaults
+already matched; nothing in the drivers changed for it.

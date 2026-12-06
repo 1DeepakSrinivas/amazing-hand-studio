@@ -5,9 +5,14 @@
 //! SYNC_WRITE are handled, and a goal position becomes the present position at
 //! once. It backs the unit tests and the CLI's `--sim` flag, so every command
 //! can be tried without hardware.
+//!
+//! [`SimBus::with_motion`] makes servos travel to their goal at the commanded
+//! speed instead, with the moving flag and present speed set along the way.
+//! The desktop app uses that so its hand view moves like a real hand.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use feetech::model::reg;
 use feetech::packet::{self, Instruction};
@@ -24,7 +29,23 @@ pub struct SimServo {
     /// Register table.
     pub mem: [u8; 128],
     pending: Option<(u8, Vec<u8>)>,
+    /// Move at the commanded speed instead of jumping to the goal.
+    realistic: bool,
+    motion: Option<Motion>,
 }
+
+/// A move in progress (realistic mode).
+#[derive(Clone, Copy, Debug)]
+struct Motion {
+    from: f32,
+    to: f32,
+    /// Steps per second, always positive.
+    speed: f32,
+    start: Instant,
+}
+
+/// Speed used when the goal speed register is 0 ("as fast as possible").
+const SIM_MAX_SPEED_STEPS: f32 = 1500.0;
 
 impl SimServo {
     /// A servo at its middle position with torque off.
@@ -42,7 +63,50 @@ impl SimServo {
             model,
             mem,
             pending: None,
+            realistic: false,
+            motion: None,
         }
+    }
+
+    fn set_u16(&mut self, addr: u8, value: u16) {
+        let a = addr as usize;
+        let b = self.model.encode_u16(value);
+        self.mem[a..a + 2].copy_from_slice(&b);
+    }
+
+    /// Advance a move in progress to time `now` (realistic mode).
+    fn update(&mut self, now: Instant) {
+        let Some(m) = self.motion else {
+            return;
+        };
+        let dist = m.to - m.from;
+        let travelled = m.speed * now.duration_since(m.start).as_secs_f32();
+        let (pos, done) = if travelled >= dist.abs() {
+            (m.to, true)
+        } else {
+            (m.from + travelled * dist.signum(), false)
+        };
+        self.set_u16(reg::PRESENT_POSITION, pos.round() as u16);
+        self.mem[reg::MOVING as usize] = u8::from(!done);
+        let speed = if done { 0 } else { m.speed.round() as u16 };
+        let speed = if dist < 0.0 && speed != 0 {
+            speed | 0x8000
+        } else {
+            speed
+        };
+        self.set_u16(reg::PRESENT_SPEED, speed);
+        if done {
+            self.motion = None;
+        }
+    }
+
+    /// Put the servo at `raw` at once (as if moved by hand), cancelling any move.
+    fn place(&mut self, raw: u16) {
+        self.motion = None;
+        self.set_u16(reg::PRESENT_POSITION, raw);
+        self.set_u16(reg::GOAL_POSITION, raw);
+        self.set_u16(reg::PRESENT_SPEED, 0);
+        self.mem[reg::MOVING as usize] = 0;
     }
 
     /// Read a 16-bit register in the servo's byte order.
@@ -54,13 +118,33 @@ impl SimServo {
     fn write(&mut self, addr: u8, data: &[u8]) {
         let a = addr as usize;
         let end = (a + data.len()).min(self.mem.len());
+        let now = Instant::now();
+        self.update(now);
         self.mem[a..end].copy_from_slice(&data[..end - a]);
-        // Moves are instantaneous in the simulator.
         let goal = reg::GOAL_POSITION as usize;
         if a <= goal + 1 && end > goal {
-            let (lo, hi) = (self.mem[goal], self.mem[goal + 1]);
-            self.mem[reg::PRESENT_POSITION as usize] = lo;
-            self.mem[reg::PRESENT_POSITION as usize + 1] = hi;
+            if self.realistic {
+                let from = self.read_u16(reg::PRESENT_POSITION) as f32;
+                let to = self.read_u16(reg::GOAL_POSITION) as f32;
+                let raw = self.read_u16(reg::GOAL_SPEED) & 0x7FFF;
+                let speed = if raw == 0 {
+                    SIM_MAX_SPEED_STEPS
+                } else {
+                    raw as f32
+                };
+                self.motion = Some(Motion {
+                    from,
+                    to,
+                    speed,
+                    start: now,
+                });
+                self.update(now);
+            } else {
+                // Moves are instantaneous by default.
+                let (lo, hi) = (self.mem[goal], self.mem[goal + 1]);
+                self.mem[reg::PRESENT_POSITION as usize] = lo;
+                self.mem[reg::PRESENT_POSITION as usize + 1] = hi;
+            }
         }
     }
 }
@@ -90,9 +174,50 @@ impl SimBus {
         }
     }
 
+    /// Make servos travel at the commanded speed instead of jumping to the goal.
+    pub fn with_motion(self, realistic: bool) -> Self {
+        for s in self.state.lock().expect("sim lock").values_mut() {
+            s.realistic = realistic;
+        }
+        self
+    }
+
     /// Handle to the simulated servos.
     pub fn state(&self) -> SimState {
         self.state.clone()
+    }
+
+    /// IDs of the servos on the simulated bus.
+    pub fn ids(&self) -> Vec<u8> {
+        self.state
+            .lock()
+            .expect("sim lock")
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    /// Replace every servo with `ids` (all of `model`), as if the bus was rewired.
+    ///
+    /// The setup wizard uses this to plug one factory-new servo (ID 1) at a time.
+    pub fn replace_servos(&self, model: Model, ids: impl IntoIterator<Item = u8>) {
+        let mut servos = self.state.lock().expect("sim lock");
+        let realistic = servos.values().next().map(|s| s.realistic).unwrap_or(false);
+        servos.clear();
+        for id in ids {
+            let mut s = SimServo::new(model, id);
+            s.realistic = realistic;
+            servos.insert(id, s);
+        }
+    }
+
+    /// Move a servo to `deg` from its middle at once, as a person turning the
+    /// horn by hand would (used to simulate placing fingers during calibration).
+    pub fn place_deg(&self, id: u8, deg: f32) {
+        if let Some(s) = self.state.lock().expect("sim lock").get_mut(&id) {
+            let raw = s.model.deg_to_steps(deg);
+            s.place(raw);
+        }
     }
 
     fn reply(id: u8, params: &[u8]) -> Vec<u8> {
@@ -112,6 +237,10 @@ impl SimBus {
         };
         let (id, inst, params) = (req.id, req.error, req.params);
         let mut servos = self.state.lock().expect("sim lock");
+        let now = Instant::now();
+        for s in servos.values_mut() {
+            s.update(now);
+        }
         match inst {
             0x83 => {
                 // SYNC_WRITE: addr, len, then (id, data[len]) blocks.
@@ -207,5 +336,54 @@ impl Transport for SimBus {
 
     fn describe(&self) -> String {
         "simulator".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::Bus;
+    use std::time::Duration;
+
+    #[test]
+    fn realistic_motion_takes_time_and_sets_moving() {
+        let sim = SimBus::new(Model::Scs0009, [1]).with_motion(true);
+        let mut bus = Bus::new(Box::new(sim.clone()));
+        // 90 degrees at 1 rad/s (about 0.2 s per 10 degrees) takes about 1.5 s.
+        bus.goto(1, 90.0, 1.0).unwrap();
+        let s = bus.read_state(1).unwrap();
+        assert!(s.moving);
+        assert!(
+            s.position_deg < 10.0,
+            "still near the start: {}",
+            s.position_deg
+        );
+        assert!(s.speed > 0.5);
+        std::thread::sleep(Duration::from_millis(100));
+        let mid = bus.read_position_deg(1).unwrap();
+        assert!(mid > 2.0 && mid < 30.0, "partway: {mid}");
+    }
+
+    #[test]
+    fn realistic_motion_reaches_goal() {
+        let sim = SimBus::new(Model::Sts3215, [3]).with_motion(true);
+        let mut bus = Bus::new(Box::new(sim)).with_model(Model::Sts3215);
+        bus.goto(3, -20.0, 20.0).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        let s = bus.read_state(3).unwrap();
+        assert!(!s.moving);
+        assert!((s.position_deg + 20.0).abs() < 0.2);
+        assert_eq!(s.speed, 0.0);
+    }
+
+    #[test]
+    fn place_and_replace() {
+        let sim = SimBus::new(Model::Scs0009, [1, 2]);
+        let mut bus = Bus::new(Box::new(sim.clone()));
+        sim.place_deg(2, 12.0);
+        assert!((bus.read_position_deg(2).unwrap() - 12.0).abs() < 0.5);
+        sim.replace_servos(Model::Scs0009, [1]);
+        assert_eq!(sim.ids(), vec![1]);
+        assert!(!bus.ping(2).unwrap());
     }
 }

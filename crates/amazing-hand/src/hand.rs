@@ -60,6 +60,14 @@ impl Hands {
         }
     }
 
+    /// Replace the configuration (after editing IDs or calibration) and drive
+    /// every hand in it again.
+    pub fn set_config(&mut self, config: Config) {
+        self.selected = (0..config.hands.len()).collect();
+        self.config = config;
+        self.sync_model();
+    }
+
     /// Use a different gesture library (e.g. a user file).
     pub fn set_library(&mut self, library: Library) {
         self.library = library;
@@ -129,6 +137,39 @@ impl Hands {
             .map(|h| (*h, finger, a1, a2, speed))
             .collect();
         self.write_moves(&moves)
+    }
+
+    /// Move several fingers at once (one frame), on every selected hand.
+    ///
+    /// Each entry is `(finger, a1, a2)` in degrees from the calibrated middle.
+    pub fn move_fingers(&mut self, fingers: &[(FingerName, f32, f32)], speed: f32) -> Result<()> {
+        let moves: Vec<_> = self
+            .selected
+            .iter()
+            .flat_map(|h| {
+                fingers
+                    .iter()
+                    .map(move |&(f, a1, a2)| (*h, f, a1, a2, speed))
+            })
+            .collect();
+        if moves.is_empty() {
+            return Ok(());
+        }
+        self.write_moves(&moves)
+    }
+
+    /// Sides of the hands being driven, in config order.
+    pub fn selected_sides(&self) -> Vec<Side> {
+        self.hands().map(|h| h.side).collect()
+    }
+
+    /// Play step `i` of `gesture` on every selected hand (one frame) and
+    /// return the pause the step asks for, in milliseconds.
+    ///
+    /// [`Hands::run_gesture`] is this in a loop with sleeps; callers that need
+    /// to stay responsive (the desktop app) call it step by step instead.
+    pub fn play_step(&mut self, gesture: &Gesture, i: usize) -> Result<u32> {
+        self.play_step_index(gesture, i)
     }
 
     fn play_step_index(&mut self, gesture: &Gesture, i: usize) -> Result<u32> {
@@ -293,6 +334,40 @@ mod tests {
         let (mut hands, sim) = sim_hands(config);
         hands.run_gesture("open").unwrap();
         assert!((pos(&sim, 1) + 35.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn move_fingers_is_one_frame() {
+        let (mut hands, sim) = sim_hands(Config::default_right());
+        hands
+            .move_fingers(
+                &[
+                    (FingerName::Index, 10.0, -10.0),
+                    (FingerName::Thumb, 5.0, 5.0),
+                ],
+                7.0,
+            )
+            .unwrap();
+        assert_eq!(sim.log.lock().unwrap().len(), 1);
+        assert!((pos(&sim, 1) - 10.0).abs() < 0.5);
+        assert!((pos(&sim, 8) - 5.0).abs() < 0.5);
+        assert!(pos(&sim, 3).abs() < 0.5, "middle finger untouched");
+    }
+
+    #[test]
+    fn set_config_reselects_all_hands() {
+        let (mut hands, _) = sim_hands(Config::default_both());
+        hands.select_side(Side::Left).unwrap();
+        hands.set_config(Config::default_both());
+        assert_eq!(hands.ids().len(), 16);
+    }
+
+    #[test]
+    fn play_step_returns_wait() {
+        let (mut hands, _) = sim_hands(Config::default_right());
+        let g = hands.library().get("open_progressive").unwrap().clone();
+        assert_eq!(hands.play_step(&g, 0).unwrap(), 200);
+        assert_eq!(hands.selected_sides(), vec![Side::Right]);
     }
 
     #[test]

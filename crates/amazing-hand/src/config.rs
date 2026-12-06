@@ -134,6 +134,46 @@ impl FingerConfig {
         let a = if self.invert[m] { -angle } else { angle };
         self.middle_deg[m] + a
     }
+
+    /// Inverse of [`FingerConfig::servo_deg`]: the gesture angle that a servo
+    /// reading of `servo_deg` corresponds to. Used to show measured poses.
+    pub fn angle_from_servo(&self, m: usize, servo_deg: f32) -> f32 {
+        let a = servo_deg - self.middle_deg[m];
+        if self.invert[m] {
+            -a
+        } else {
+            a
+        }
+    }
+}
+
+/// Where one finger points, from its two motor angles (gesture convention).
+///
+/// The two servos of a finger work as a differential: turning them in opposite
+/// directions curls the finger, turning them the same way swings it sideways.
+/// This is how Pollen's demos are written (`[90, -90]` closes, `[-35, 35]`
+/// opens, `[4, 90]` spreads).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FingerPose {
+    /// Curl in degrees: positive closes the finger, negative opens it.
+    pub flex: f32,
+    /// Sideways swing in degrees.
+    pub spread: f32,
+}
+
+impl FingerPose {
+    /// Pose from motor angles `a1`, `a2` (degrees from the middle).
+    pub fn from_motors(a1: f32, a2: f32) -> Self {
+        Self {
+            flex: (a1 - a2) / 2.0,
+            spread: (a1 + a2) / 2.0,
+        }
+    }
+
+    /// Motor angles `(a1, a2)` for this pose.
+    pub fn to_motors(self) -> (f32, f32) {
+        (self.spread + self.flex, self.spread - self.flex)
+    }
 }
 
 /// The four fingers of one hand.
@@ -441,6 +481,30 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn angle_from_servo_inverts_servo_deg() {
+        let f = FingerConfig {
+            ids: [1, 2],
+            middle_deg: [3.0, -4.5],
+            invert: [false, true],
+        };
+        for m in 0..2 {
+            for a in [-90.0, -12.5, 0.0, 47.0] {
+                assert!((f.angle_from_servo(m, f.servo_deg(m, a)) - a).abs() < 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn finger_pose_matches_pollen_conventions() {
+        let close = FingerPose::from_motors(90.0, -90.0);
+        assert_eq!((close.flex, close.spread), (90.0, 0.0));
+        let open = FingerPose::from_motors(-35.0, 35.0);
+        assert_eq!((open.flex, open.spread), (-35.0, 0.0));
+        let spread = FingerPose::from_motors(4.0, 90.0);
+        assert_eq!(spread.to_motors(), (4.0, 90.0));
+    }
 
     #[test]
     fn default_layouts() {

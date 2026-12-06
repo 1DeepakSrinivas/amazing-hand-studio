@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/feetech", "crates/amazing-hand", "crates/ahand-cli"]
+members = ["crates/feetech", "crates/amazing-hand", "crates/ahand-cli", "crates/ahand-studio"]
 
 [workspace.package]
 version = "0.1.0"

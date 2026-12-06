@@ -14,6 +14,18 @@ by Pollen Robotics, including the Seeed Studio kit. Two parts:
 Both read the same gesture file, `shared/gestures.toml`, transcribed from
 Pollen's demos.
 
+There is also a desktop app, **Amazing Hand Studio**, with a guided servo
+setup, one-click calibration and a live 3D view of the hand driven by the
+servo readings. It works with the simulator too:
+
+```
+cargo run -p ahand-studio --release -- --sim
+```
+
+See [docs/STUDIO.md](docs/STUDIO.md) for setup on each OS and screenshots.
+
+![Amazing Hand Studio](docs/images/studio/02-control.png)
+
 ```
  PC (Windows / Linux / macOS)                       Amazing Hand
  ahand ──USB──> Bus Servo Driver Board (USB mode) ──> 8 x SCS0009
@@ -39,7 +51,8 @@ Download them from a workflow run, or build from source:
 cargo install --path crates/ahand-cli
 ```
 
-Rust 1.75 or newer is enough. No system packages are needed on any OS (the
+Rust 1.75 or newer is enough for the CLI and libraries (the desktop app needs
+1.95). No system packages are needed on any OS (the
 serial library is built without libudev on Linux).
 
 On Linux, add yourself to the `dialout` group (`uucp` on Arch) to open serial
@@ -129,11 +142,12 @@ west flash
 | `crates/feetech` | Feetech SCS/STS protocol, `no_std` |
 | `crates/amazing-hand` | Hand library: bus, config, gestures, simulator |
 | `crates/ahand-cli` | The `ahand` tool |
+| `crates/ahand-studio` | Amazing Hand Studio, the desktop app (egui) |
 | `firmware/` | Zephyr application for the XIAO nRF54L15 |
 | `shared/gestures.toml` | Gestures and the demo sequence |
 | `tools/gen_gestures.py` | Turns the TOML into the firmware's C table |
 | `config/` | Example hand configs |
-| `docs/` | Plan, wiring, firmware notes |
+| `docs/` | Plan, wiring, firmware and desktop app notes |
 
 ## Tests
 

@@ -118,6 +118,56 @@ jobs:
             dist/*.zip
             dist/*.tar.gz
 
+  studio:
+    name: Studio ${{ matrix.target }}
+    needs: rust-test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, exe: ahand-studio }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, exe: ahand-studio.exe }
+          - { os: macos-latest, target: aarch64-apple-darwin, exe: ahand-studio }
+          - { os: macos-latest, target: x86_64-apple-darwin, exe: ahand-studio }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: studio-${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --locked -p ahand-studio --target ${{ matrix.target }}
+      - name: Screenshot tour (simulator)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb libgl1 libxkbcommon-x11-0
+          xvfb-run -a -s "-screen 0 1440x900x24" target/${{ matrix.target }}/release/ahand-studio --tour tour
+          ls tour/*.png
+      - name: Package
+        shell: bash
+        run: |
+          name=ahand-studio-${{ matrix.target }}
+          mkdir -p "dist/$name"
+          cp target/${{ matrix.target }}/release/${{ matrix.exe }} "dist/$name/"
+          cp README.md LICENSE NOTICE docs/STUDIO.md docs/WIRING.md "dist/$name/"
+          cp -r config "dist/$name/"
+          cd dist
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            7z a "$name.zip" "$name" > /dev/null
+          else
+            tar czf "$name.tar.gz" "$name"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ahand-studio-${{ matrix.target }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+
   firmware:
     name: Firmware (xiao_nrf54l15)
     runs-on: ubuntu-latest
@@ -184,7 +234,7 @@ jobs:
   release:
     name: Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, firmware, firmware-host-tests]
+    needs: [build, studio, firmware, firmware-host-tests]
     runs-on: ubuntu-latest
     permissions:
       contents: write

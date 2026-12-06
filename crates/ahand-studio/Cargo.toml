@@ -1,0 +1,35 @@
+[package]
+name = "ahand-studio"
+description = "Amazing Hand Studio: desktop app to set up, calibrate and drive an Amazing Hand"
+version.workspace = true
+edition.workspace = true
+# eframe/egui 0.38 needs a newer compiler than the CLI and the libraries.
+rust-version = "1.95"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "ahand-studio"
+path = "src/main.rs"
+
+[dependencies]
+amazing-hand = { workspace = true }
+feetech = { workspace = true, features = ["std"] }
+# glow (OpenGL) instead of wgpu: smaller, starts on old GPUs, VMs and remote
+# desktops, and needs no Vulkan/Metal/DX12 driver.
+eframe = { version = "0.38", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "links",
+    "persistence",
+    "wayland",
+    "x11",
+] }
+# egui's bundled emoji font, used for the icons.
+egui = { version = "0.38", default-features = false, features = ["monochrome_emoji_fonts"] }
+serde = { version = "1", features = ["derive"] }
+rfd = "0.18"
+image = { version = "0.25", default-features = false, features = ["png"] }
