@@ -14,16 +14,20 @@ directly.
 
 ## Mode: UART (XIAO drives the bus)
 
-The Seeed wiki describes two modes for the Driver Board:
+The board has two modes, set by a 2-pin jumper on the front and solder-jumper
+pads on the back. The Seeed wiki pages contradict each other about the front
+jumper, so this table follows Seeed support and a confirmed working setup on
+Seeed's forum rather than the wiki text:
 
 | Mode | Front 2-pin header | Back solder-jumper pads | Who talks to the servos |
 | --- | --- | --- | --- |
-| UART | open, no jumper cap | as shipped | the XIAO plugged into the board |
-| USB | jumper cap fitted | bridged with solder | a computer on the board's USB port |
+| USB (as shipped) | jumper cap fitted | bridged | a computer on the board's USB port |
+| UART | jumper cap fitted (try removed if it fails) | open, no bridge | the XIAO plugged into the board |
 
-For this project use UART mode: leave the front header open. If you bridged the
-back pads earlier for USB mode and the XIAO gets no replies, check those pads
-against the Seeed wiki.
+The board ships in USB mode. In USB mode the board's USB serial chip stays
+connected to the servo lines, so a XIAO plugged in on top shares the wire
+with it and may hear nothing back. For the firmware in this repo, open the
+back pads. If the servos still do not answer, follow `docs/BUS-DEBUG.md`.
 
 ## Signals
 
@@ -37,8 +41,9 @@ shown on the silkscreen. No extra wires are needed. If you wire it by hand:
 | GND | GND | | GND |
 
 The bus runs at 1,000,000 baud, 8N1, which is the servos' factory setting and
-the rate in Seeed's examples. The board has a direction buffer, so the XIAO does
-not see its own bytes echoed back.
+the rate in Seeed's examples. Whether the board echoes the XIAO's own bytes
+back is not confirmed: Seeed does not document it, and one forum user saw an
+echo in UART mode. `ahand sniff` shows it either way.
 
 ## Power
 
