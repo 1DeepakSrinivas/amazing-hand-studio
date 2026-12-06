@@ -1,0 +1,18 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * Seeed XIAO nRF52840 (Sense) on the Seeed Bus Servo Driver Board.
+ *
+ * Servo bus: uart0, D6 = P1.11 = TX, D7 = P1.12 = RX, 1 Mbaud.
+ * The console and shell run on the USB CDC ACM port.
+ */
+
+/ {
+	aliases {
+		servo-uart = &uart0;
+	};
+};
+
+&uart0 {
+	status = "okay";
+	current-speed = <1000000>;
+};

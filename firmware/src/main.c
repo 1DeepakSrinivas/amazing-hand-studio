@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
- * Amazing Hand firmware for the Seeed XIAO nRF54L15 (Sense).
+ * Amazing Hand firmware for the Seeed XIAO nRF54L15 and nRF52840 (Sense).
  *
- * - Servo bus: uart21 on D6 (TX) / D7 (RX) at 1 Mbaud, to the Seeed Bus
- *   Servo Driver Board in UART mode.
- * - Console: the board's USB port (uart20 through the on-board debugger),
- *   115200 baud, with `ah ...` shell commands.
- * - User button: start or stop Pollen's demo loop.
+ * - Servo bus: D6 (TX) / D7 (RX) at 1 Mbaud, to the Seeed Bus Servo Driver
+ *   Board in UART mode (uart21 on the nRF54L15, uart0 on the nRF52840).
+ * - Console: the board's USB port with `ah ...` shell commands (uart20 through
+ *   the on-board debugger on the nRF54L15, USB CDC ACM on the nRF52840).
+ * - User button (nRF54L15): start or stop Pollen's demo loop.
  * - LED: on while the demo runs.
  */
 
@@ -30,6 +30,7 @@ static struct gpio_callback button_cb;
 static const struct gpio_dt_spec led = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
 #endif
 
+#ifdef HAVE_BUTTON
 static void toggle_demo(struct k_work *work)
 {
 	ARG_UNUSED(work);
@@ -42,7 +43,6 @@ static void toggle_demo(struct k_work *work)
 
 static K_WORK_DELAYABLE_DEFINE(button_work, toggle_demo);
 
-#ifdef HAVE_BUTTON
 static void button_pressed(const struct device *dev, struct gpio_callback *cb, uint32_t pins)
 {
 	ARG_UNUSED(dev);

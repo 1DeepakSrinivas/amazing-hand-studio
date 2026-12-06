@@ -4,3 +4,4 @@
 twister-out*/
 *.swp
 .DS_Store
+firmware/build*/
