@@ -1,0 +1,32 @@
+# Amazing Hand configuration (ahand). One [[hand]] per hand on the bus.
+# ids: servo IDs of motor 1 and motor 2 of each finger.
+# middle_deg: calibrated middle angle of each motor (`ahand calibrate`).
+# invert: flip the direction of a motor that was mounted the other way.
+# model: SCS0009 (original hand) or STS3215 (enhanced build).
+
+baudrate = 1000000
+
+[[hand]]
+side = "left"
+model = "SCS0009"
+speed_scale = 1.0
+
+[hand.fingers.index]
+ids = [1, 2]
+middle_deg = [0.0, 0.0]
+invert = [false, false]
+
+[hand.fingers.middle]
+ids = [3, 4]
+middle_deg = [0.0, 0.0]
+invert = [false, false]
+
+[hand.fingers.ring]
+ids = [5, 6]
+middle_deg = [0.0, 0.0]
+invert = [false, false]
+
+[hand.fingers.thumb]
+ids = [7, 8]
+middle_deg = [0.0, 0.0]
+invert = [false, false]

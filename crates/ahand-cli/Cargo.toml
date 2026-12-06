@@ -1,0 +1,23 @@
+[package]
+name = "ahand-cli"
+description = "ahand: command-line tool for the Amazing Hand (Windows, Linux, macOS)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "ahand"
+path = "src/main.rs"
+
+[dependencies]
+amazing-hand = { workspace = true }
+feetech = { workspace = true, features = ["std"] }
+anyhow = "1"
+clap = { version = "4.5", features = ["derive", "env"] }
+
+[dev-dependencies]
+assert_cmd = "2"
+predicates = "3"
