@@ -51,8 +51,9 @@ Options (add after `--`, or put them in `firmware/prj.conf`):
 
 Example: `west build -b xiao_nrf54l15/nrf54l15/cpuapp amazing-hand/firmware -- -DCONFIG_AHAND_HANDS=2`
 
-CI builds the firmware on every push and publishes `zephyr.hex` and
-`zephyr.elf`, so you can also flash a prebuilt image.
+A CI run (started by hand from the Actions tab) also builds the firmware and
+keeps `zephyr.hex` and `zephyr.elf` as artifacts, so you can flash a prebuilt
+image.
 
 ## Flash
 

@@ -1,10 +1,12 @@
 name: CI
 
+# Automatic runs are off to save Actions minutes. Start a run by hand from the
+# Actions tab (Run workflow). To turn them back on, add under `on:`:
+#   push:
+#     branches: [main]
+#     tags: ["v*"]
+#   pull_request:
 on:
-  push:
-    branches: [main]
-    tags: ["v*"]
-  pull_request:
   workflow_dispatch:
 
 permissions:

@@ -23,7 +23,9 @@ Pollen's demos.
 
 ## Get the binaries
 
-Every push builds `ahand` for:
+The CI workflow builds `ahand` for the targets below. Automatic runs are off;
+start one by hand from the Actions tab (Run workflow).
+
 
 | OS | Targets |
 | --- | --- |
@@ -31,7 +33,7 @@ Every push builds `ahand` for:
 | Windows | x86_64 (`ahand.exe`) |
 | macOS | Apple Silicon and Intel |
 
-Download them from the Actions run or a GitHub release, or build from source:
+Download them from a workflow run, or build from source:
 
 ```
 cargo install --path crates/ahand-cli
