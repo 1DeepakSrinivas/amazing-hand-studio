@@ -144,16 +144,29 @@ int hand_read_positions(uint8_t h, float deg[AH_FINGERS][2])
 	}
 	hc = cfg.hand[h];
 	hand_unlock();
+
+	/* STS3215: one SYNC_READ for the whole hand; read singly what it missed. */
+	uint8_t ids[AH_FINGERS * 2];
+	uint8_t raw[AH_FINGERS * 2][2];
+	uint8_t answered[AH_FINGERS * 2] = {0};
+
 	for (int f = 0; f < AH_FINGERS; f++) {
-		for (int m = 0; m < 2; m++) {
-			uint8_t raw[2];
-			int r = servo_read(hc.f[f].id[m], FT_REG_PRESENT_POS, 2, raw, NULL);
+		ids[2 * f] = hc.f[f].id[0];
+		ids[2 * f + 1] = hc.f[f].id[1];
+	}
+	if (ft_model_has_sync_read(hc.model)) {
+		(void)servo_sync_read(FT_REG_PRESENT_POS, 2, ids, ARRAY_SIZE(ids), &raw[0][0],
+				      answered);
+	}
+	for (size_t i = 0; i < ARRAY_SIZE(ids); i++) {
+		if (!answered[i]) {
+			int r = servo_read(ids[i], FT_REG_PRESENT_POS, 2, raw[i], NULL);
 
 			if (r) {
 				return r;
 			}
-			deg[f][m] = ft_steps_to_deg(hc.model, ft_get_u16(hc.model, raw));
 		}
+		deg[i / 2][i % 2] = ft_steps_to_deg(hc.model, ft_get_u16(hc.model, raw[i]));
 	}
 	return 0;
 }

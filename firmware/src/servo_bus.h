@@ -28,4 +28,13 @@ int servo_write(uint8_t id, uint8_t addr, const uint8_t *data, size_t n);
 int servo_write_u8(uint8_t id, uint8_t addr, uint8_t v);
 int servo_send(const uint8_t *frame, size_t len); /* no reply expected */
 
+/*
+ * SYNC_READ `len` bytes at `addr` from each servo in `ids` (STS3215 only).
+ * Servo i's bytes go to out[i * len]; answered[i] is set to 1 if it replied.
+ * Returns the number of servos that answered, or < 0. Long requests are
+ * split so each reply fits in one FT_MAX_FRAME buffer.
+ */
+int servo_sync_read(uint8_t addr, uint8_t len, const uint8_t *ids, size_t n_ids,
+		    uint8_t *out, uint8_t *answered);
+
 #endif /* AH_SERVO_BUS_H */

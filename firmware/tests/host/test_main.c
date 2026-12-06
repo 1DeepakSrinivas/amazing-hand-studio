@@ -261,6 +261,78 @@ static void test_sts_model(void)
 	CHECK(out[14] == 8 && out[15] == 0x00 && out[16] == 0x04);
 }
 
+/* Build one status frame (error 0) into out; returns its length. */
+static size_t status_frame(uint8_t id, const uint8_t *params, size_t n, uint8_t *out)
+{
+	int len = ft_encode(id, FT_PING, params, n, out, FT_MAX_FRAME);
+
+	out[4] = 0; /* error byte */
+	out[len - 1] = ft_checksum(&out[2], (size_t)len - 3);
+	return (size_t)len;
+}
+
+struct sync_seen {
+	int ids[4];
+	uint16_t raw[4];
+};
+
+static void on_sync(void *ctx, size_t index, const struct ft_status *st)
+{
+	struct sync_seen *seen = ctx;
+
+	seen->ids[index] = st->id;
+	seen->raw[index] = ft_get_u16(FT_STS3215, st->params);
+}
+
+static void test_sync_read(void)
+{
+	uint8_t out[32];
+	/* Same frame as the Rust crate's test: read 56/2 from servos 1, 2, 3. */
+	static const uint8_t want[] = {0xFF, 0xFF, 0xFE, 0x07, 0x82, 0x38,
+				       0x02, 0x01, 0x02, 0x03, 0x38};
+	static const uint8_t ids[] = {1, 2, 3};
+	int n = ft_encode_sync_read(FT_REG_PRESENT_POS, 2, ids, 3, out, sizeof(out));
+
+	CHECK_BYTES(out, n, want);
+	CHECK(ft_sync_read_reply_len(3, 2) == 24);
+	CHECK(ft_expected_reply_len(FT_BROADCAST_ID, FT_SYNC_READ, 2) == 0);
+	CHECK(ft_encode_sync_read(56, 2, ids, 3, out, 10) == FT_E_BUFFER);
+
+	/* Servo 2 is missing: replies from 1 and 3 only. */
+	uint8_t rx[64];
+	static const uint8_t p1[] = {0x00, 0x08}, p3[] = {0xFF, 0x07};
+	size_t len = status_frame(1, p1, 2, rx);
+
+	len += status_frame(3, p3, 2, &rx[len]);
+	struct sync_seen seen = {{-1, -1, -1, -1}, {0}};
+
+	CHECK(ft_decode_sync_read(rx, len, ids, 3, 2, on_sync, &seen) == 2);
+	CHECK(seen.ids[0] == 1 && seen.raw[0] == 0x0800);
+	CHECK(seen.ids[1] == -1);
+	CHECK(seen.ids[2] == 3 && seen.raw[2] == 0x07FF);
+
+	/* Out of order and wrong length are rejected. */
+	static const uint8_t ids_31[] = {3, 1};
+
+	CHECK(ft_decode_sync_read(rx, len, ids_31, 2, 2, NULL, NULL) == FT_E_WRONG_ID);
+	CHECK(ft_decode_sync_read(rx, len, ids, 3, 1, NULL, NULL) == FT_E_WRONG_PARAMS);
+	CHECK(ft_decode_sync_read(rx, 0, ids, 3, 2, NULL, NULL) == 0);
+}
+
+static void test_signed_values(void)
+{
+	CHECK(ft_from_sign_magnitude(0x8005, 15) == -5);
+	CHECK(ft_from_sign_magnitude(0x0405, 10) == -5);
+	CHECK(ft_to_sign_magnitude(-5, 15) == 0x8005);
+	CHECK(ft_to_sign_magnitude(-5000, 10) == 0x07FF);
+	CHECK(ft_decode_position(FT_STS3215, 0x800A) == -10);
+	CHECK(ft_decode_position(FT_SCS0009, 0xFC00 | 511) == 511);
+	CHECK(ft_decode_load(FT_SCS0009, 0x0400 | 300) == -300);
+	CHECK(ft_steps_to_deg(FT_STS3215, 0x800A) < -180.0f);
+	CHECK(ft_model_has_sync_read(FT_STS3215));
+	CHECK(!ft_model_has_sync_read(FT_SCS0009));
+}
+
 int main(void)
 {
 	test_checksum_and_ping();
@@ -271,6 +343,8 @@ int main(void)
 	test_gesture_table();
 	test_calibration_and_sides();
 	test_sts_model();
+	test_sync_read();
+	test_signed_values();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }

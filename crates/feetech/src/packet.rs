@@ -197,6 +197,84 @@ pub fn encode_sync_write(
     Ok(total)
 }
 
+/// Encode a SYNC_READ of `len` bytes at `addr` from every servo in `ids`.
+///
+/// Matches `SCS::syncReadPacketTx` in Feetech's SDK:
+/// `FF FF FE (n+4) 82 addr len id... checksum`. Each servo then answers with
+/// an ordinary status packet, in the order of `ids`. Only the STS/SMS series
+/// supports it (see `Model::supports_sync_read`).
+pub fn encode_sync_read(addr: u8, len: u8, ids: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+    let n_params = 2 + ids.len();
+    if n_params > 253 {
+        return Err(Error::TooLong);
+    }
+    let total = MIN_FRAME_LEN + n_params;
+    if out.len() < total {
+        return Err(Error::BufferTooSmall);
+    }
+    out[0] = HEADER[0];
+    out[1] = HEADER[1];
+    out[2] = BROADCAST_ID;
+    out[3] = (n_params + 2) as u8;
+    out[4] = Instruction::SyncRead as u8;
+    out[5] = addr;
+    out[6] = len;
+    out[7..7 + ids.len()].copy_from_slice(ids);
+    out[total - 1] = checksum(&out[2..total - 1]);
+    Ok(total)
+}
+
+/// Bytes a SYNC_READ of `len` bytes from `n_ids` servos produces when every
+/// servo answers: one status packet of `6 + len` bytes each.
+pub fn sync_read_reply_len(n_ids: usize, len: u8) -> usize {
+    n_ids * (MIN_FRAME_LEN + len as usize)
+}
+
+/// Decode the status packets that answer a SYNC_READ.
+///
+/// `each` is called with the index in `ids` and the packet, for every servo
+/// that answered. Servos that did not answer are skipped, as the SDK's
+/// `syncReadPacketRx` does, but answers must come in the order of `ids` and
+/// carry exactly `len` bytes. Returns how many servos answered.
+pub fn decode_sync_read<'a>(
+    buf: &'a [u8],
+    ids: &[u8],
+    len: u8,
+    mut each: impl FnMut(usize, Status<'a>),
+) -> Result<usize, Error> {
+    let mut rest = buf;
+    let mut next = 0;
+    let mut count = 0;
+    while !rest.is_empty() {
+        let (status, used) = match decode_status(rest) {
+            Ok(v) => v,
+            // Trailing noise after the last packet is ignored.
+            Err(Error::NoHeader) => break,
+            Err(e) => return Err(e),
+        };
+        let index = match ids[next..].iter().position(|&id| id == status.id) {
+            Some(i) => next + i,
+            None => {
+                return Err(Error::WrongId {
+                    expected: ids.get(next).copied().unwrap_or(BROADCAST_ID),
+                    got: status.id,
+                })
+            }
+        };
+        if status.params.len() != len as usize {
+            return Err(Error::WrongParamLen {
+                expected: len as usize,
+                got: status.params.len(),
+            });
+        }
+        each(index, status);
+        count += 1;
+        next = index + 1;
+        rest = &rest[used..];
+    }
+    Ok(count)
+}
+
 /// Number of reply bytes a request sent to `id` will produce (0 = no reply).
 ///
 /// Broadcast frames get no reply, except PING. READ replies carry the bytes
@@ -416,6 +494,83 @@ mod tests {
             expected_reply_len(BROADCAST_ID, Instruction::SyncWrite, 0),
             0
         );
+    }
+
+    fn status_frame(id: u8, params: &[u8]) -> ([u8; 16], usize) {
+        let mut out = [0u8; 16];
+        // A status packet has the same layout as a request, with the error
+        // byte (0 here) where the instruction goes.
+        out[0] = 0xFF;
+        out[1] = 0xFF;
+        out[2] = id;
+        out[3] = (params.len() + 2) as u8;
+        out[4] = 0;
+        out[5..5 + params.len()].copy_from_slice(params);
+        let n = MIN_FRAME_LEN + params.len();
+        out[n - 1] = checksum(&out[2..n - 1]);
+        (out, n)
+    }
+
+    #[test]
+    fn encodes_sync_read_like_sdk() {
+        // Read present position (56, 2 bytes) from servos 1, 2 and 3.
+        let mut out = [0u8; 16];
+        let n = encode_sync_read(56, 2, &[1, 2, 3], &mut out).unwrap();
+        assert_eq!(n, 11);
+        assert_eq!(
+            &out[..10],
+            &[0xFF, 0xFF, 0xFE, 0x07, 0x82, 0x38, 0x02, 1, 2, 3]
+        );
+        // FE+07+82+38+02+01+02+03 = 0x1C7 -> 0xC7, !0xC7 = 0x38
+        assert_eq!(out[10], 0x38);
+        assert_eq!(sync_read_reply_len(3, 2), 24);
+        assert_eq!(
+            expected_reply_len(BROADCAST_ID, Instruction::SyncRead, 2),
+            0
+        );
+    }
+
+    #[test]
+    fn decodes_sync_read_replies_in_order() {
+        let mut buf = [0u8; 64];
+        let mut n = 0;
+        for (id, p) in [(1u8, [0x00, 0x08]), (3, [0xFF, 0x07])] {
+            let (f, len) = status_frame(id, &p);
+            buf[n..n + len].copy_from_slice(&f[..len]);
+            n += len;
+        }
+        let mut seen = [None; 3];
+        let count = decode_sync_read(&buf[..n], &[1, 2, 3], 2, |i, s| {
+            seen[i] = Some((s.id, s.params[0], s.params[1]));
+        })
+        .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(seen, [Some((1, 0x00, 0x08)), None, Some((3, 0xFF, 0x07))]);
+    }
+
+    #[test]
+    fn sync_read_rejects_out_of_order_and_bad_length() {
+        let (f3, n3) = status_frame(3, &[0, 0]);
+        let (f1, n1) = status_frame(1, &[0, 0]);
+        let mut buf = [0u8; 32];
+        buf[..n3].copy_from_slice(&f3[..n3]);
+        buf[n3..n3 + n1].copy_from_slice(&f1[..n1]);
+        assert_eq!(
+            decode_sync_read(&buf[..n3 + n1], &[1, 3], 2, |_, _| {}),
+            Err(Error::WrongId {
+                expected: BROADCAST_ID,
+                got: 1
+            })
+        );
+        let (f, n) = status_frame(1, &[0]);
+        assert_eq!(
+            decode_sync_read(&f[..n], &[1], 2, |_, _| {}),
+            Err(Error::WrongParamLen {
+                expected: 2,
+                got: 1
+            })
+        );
+        assert_eq!(decode_sync_read(&[], &[1], 2, |_, _| {}), Ok(0));
     }
 
     #[test]

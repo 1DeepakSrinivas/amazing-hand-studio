@@ -1,9 +1,9 @@
 //! A simulated servo bus.
 //!
 //! [`SimBus`] answers Feetech frames the way real servos do: each simulated
-//! servo has a 128-byte register table, PING/READ/WRITE/REG_WRITE/ACTION and
-//! SYNC_WRITE are handled, and a goal position becomes the present position at
-//! once. It backs the unit tests and the CLI's `--sim` flag, so every command
+//! servo has a 128-byte register table, PING/READ/WRITE/REG_WRITE/ACTION,
+//! SYNC_WRITE and (for STS servos) SYNC_READ are handled, and a goal position
+//! becomes the present position at once. It backs the unit tests and the CLI's `--sim` flag, so every command
 //! can be tried without hardware.
 //!
 //! [`SimBus::with_motion`] makes servos travel to their goal at the commanded
@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use feetech::model::reg;
+use feetech::model::{self, reg};
 use feetech::packet::{self, Instruction};
 use feetech::Model;
 
@@ -116,6 +116,16 @@ impl SimServo {
     }
 
     fn write(&mut self, addr: u8, data: &[u8]) {
+        if addr == reg::TORQUE_ENABLE
+            && data.first() == Some(&model::CALIBRATE_MIDDLE)
+            && self.model.supports_middle_calibration()
+        {
+            // Middle calibration: the servo stores an offset so that where it
+            // stands now reads as the centre. The torque setting is unchanged.
+            self.update(Instant::now());
+            self.place(self.model.center_step());
+            return;
+        }
         let a = addr as usize;
         let end = (a + data.len()).min(self.mem.len());
         let now = Instant::now();
@@ -220,6 +230,16 @@ impl SimBus {
         }
     }
 
+    /// Frames sent so far, oldest first.
+    pub fn sent(&self) -> Vec<Vec<u8>> {
+        self.log.lock().expect("sim log").clone()
+    }
+
+    /// Forget the frames sent so far.
+    pub fn clear_log(&self) {
+        self.log.lock().expect("sim log").clear();
+    }
+
     fn reply(id: u8, params: &[u8]) -> Vec<u8> {
         let mut out = vec![0u8; packet::MIN_FRAME_LEN + params.len()];
         // A status frame has the same layout as a request with error 0 in the
@@ -256,6 +276,23 @@ impl SimBus {
                     }
                 }
                 Vec::new()
+            }
+            0x82 if id == packet::BROADCAST_ID => {
+                // SYNC_READ: addr, len, then IDs. Each servo that is present
+                // answers in turn; SCS servos ignore the instruction.
+                if params.len() < 2 {
+                    return Vec::new();
+                }
+                let (a, n) = (params[0] as usize, params[1] as usize);
+                let mut out = Vec::new();
+                for sid in &params[2..] {
+                    if let Some(s) = servos.get(sid) {
+                        if s.model.supports_sync_read() {
+                            out.extend(Self::reply(*sid, &s.mem[a.min(128)..(a + n).min(128)]));
+                        }
+                    }
+                }
+                out
             }
             _ if id == packet::BROADCAST_ID => {
                 if inst == Instruction::Ping as u8 {

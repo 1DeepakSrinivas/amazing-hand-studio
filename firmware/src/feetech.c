@@ -122,9 +122,79 @@ int ft_encode_sync_write(uint8_t addr, uint8_t block_len, const uint8_t *ids,
 	return (int)total;
 }
 
+int ft_encode_sync_read(uint8_t addr, uint8_t len, const uint8_t *ids, size_t n_ids,
+			uint8_t *out, size_t cap)
+{
+	size_t n_params = 2 + n_ids;
+
+	if (n_params > 253) {
+		return FT_E_TOO_LONG;
+	}
+	size_t total = n_params + 6;
+
+	if (cap < total) {
+		return FT_E_BUFFER;
+	}
+	out[0] = 0xFF;
+	out[1] = 0xFF;
+	out[2] = FT_BROADCAST_ID;
+	out[3] = (uint8_t)(n_params + 2);
+	out[4] = FT_SYNC_READ;
+	out[5] = addr;
+	out[6] = len;
+	if (n_ids) {
+		memcpy(&out[7], ids, n_ids);
+	}
+	out[total - 1] = ft_checksum(&out[2], total - 3);
+	return (int)total;
+}
+
+size_t ft_sync_read_reply_len(size_t n_ids, uint8_t len)
+{
+	return n_ids * (FT_MIN_FRAME + (size_t)len);
+}
+
+int ft_decode_sync_read(const uint8_t *buf, size_t buf_len, const uint8_t *ids,
+			size_t n_ids, uint8_t len, ft_sync_read_cb cb, void *ctx)
+{
+	size_t pos = 0;
+	size_t next = 0;
+	int count = 0;
+
+	while (pos < buf_len) {
+		struct ft_status st;
+		int used = ft_decode_status(&buf[pos], buf_len - pos, &st);
+
+		if (used == FT_E_NO_HEADER) {
+			break; /* trailing noise */
+		}
+		if (used < 0) {
+			return used;
+		}
+		size_t i = next;
+
+		while (i < n_ids && ids[i] != st.id) {
+			i++;
+		}
+		if (i == n_ids) {
+			return FT_E_WRONG_ID;
+		}
+		if (st.n_params != len) {
+			return FT_E_WRONG_PARAMS;
+		}
+		if (cb) {
+			cb(ctx, i, &st);
+		}
+		count++;
+		next = i + 1;
+		pos += (size_t)used;
+	}
+	return count;
+}
+
 size_t ft_expected_reply_len(uint8_t id, uint8_t inst, uint8_t read_len)
 {
-	if (inst == FT_SYNC_WRITE) {
+	if (inst == FT_SYNC_WRITE || inst == FT_SYNC_READ) {
 		return 0;
 	}
 	if (inst == FT_PING) {
@@ -277,10 +347,46 @@ uint16_t ft_deg_to_steps(enum ft_model m, float deg)
 	return (uint16_t)round_pos(raw);
 }
 
+int32_t ft_from_sign_magnitude(uint16_t raw, uint8_t sign_bit)
+{
+	uint16_t sign = (uint16_t)(1u << sign_bit);
+	int32_t mag = (int32_t)(raw & (uint16_t)(sign - 1u));
+
+	return (raw & sign) ? -mag : mag;
+}
+
+uint16_t ft_to_sign_magnitude(int32_t v, uint8_t sign_bit)
+{
+	uint16_t sign = (uint16_t)(1u << sign_bit);
+	uint32_t mag = v < 0 ? (uint32_t)(-(int64_t)v) : (uint32_t)v;
+
+	if (mag > (uint32_t)(sign - 1u)) {
+		mag = sign - 1u;
+	}
+	return (uint16_t)(v < 0 ? (mag | sign) : mag);
+}
+
+bool ft_model_has_sync_read(enum ft_model m)
+{
+	return m == FT_STS3215;
+}
+
+int32_t ft_decode_position(enum ft_model m, uint16_t raw)
+{
+	return m == FT_STS3215 ? ft_from_sign_magnitude(raw, 15) : (int32_t)(raw & 0x3FF);
+}
+
+int16_t ft_decode_load(enum ft_model m, uint16_t raw)
+{
+	(void)m;
+	return (int16_t)ft_from_sign_magnitude(raw, 10);
+}
+
 float ft_steps_to_deg(enum ft_model m, uint16_t steps)
 {
-	steps &= (m == FT_STS3215) ? 0x7FFF : 0x3FF;
-	return ((float)steps - (float)ft_model_center(m)) * deg_per_step(m);
+	int32_t s = ft_decode_position(m, steps);
+
+	return ((float)s - (float)ft_model_center(m)) * deg_per_step(m);
 }
 
 uint16_t ft_speed_to_raw(enum ft_model m, float rad_per_s)

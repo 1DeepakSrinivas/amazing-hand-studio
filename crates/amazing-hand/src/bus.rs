@@ -10,6 +10,14 @@ use crate::{Error, Result};
 /// Highest ID a servo can take (254 is broadcast).
 pub const MAX_ID: u8 = 253;
 
+/// Most reply bytes one SYNC_READ may produce. The nRF bridge firmware buffers
+/// at most one 259-byte frame per transfer, so larger reads are split.
+pub const SYNC_READ_MAX_REPLY: usize = 255;
+
+/// First and last register of the block [`Bus::read_state`] reads.
+const STATE_START: u8 = reg::PRESENT_POSITION;
+const STATE_LEN: u8 = reg::MOVING - reg::PRESENT_POSITION + 1;
+
 /// Live readings from one servo.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ServoState {
@@ -21,6 +29,8 @@ pub struct ServoState {
     pub speed: f32,
     /// Load, raw (sign on bit 10).
     pub load_raw: u16,
+    /// Load in 0.1 % of maximum torque, signed by direction.
+    pub load: i16,
     /// Supply voltage in volts.
     pub voltage: f32,
     /// Temperature in degrees Celsius.
@@ -192,21 +202,132 @@ impl Bus {
 
     /// Read position, speed, load, voltage, temperature and moving flag at once.
     pub fn read_state(&mut self, id: u8) -> Result<ServoState> {
-        let start = reg::PRESENT_POSITION;
-        let len = reg::MOVING - start + 1;
-        let b = self.read(id, start, len)?;
-        let at = |a: u8| (a - start) as usize;
+        let b = self.read(id, STATE_START, STATE_LEN)?;
+        Ok(self.parse_state(&b))
+    }
+
+    fn parse_state(&self, b: &[u8]) -> ServoState {
+        let at = |a: u8| (a - STATE_START) as usize;
         let u16_at = |a: u8| self.model.decode_u16([b[at(a)], b[at(a) + 1]]);
         let position_raw = u16_at(reg::PRESENT_POSITION);
-        Ok(ServoState {
+        let load_raw = u16_at(reg::PRESENT_LOAD);
+        ServoState {
             position_deg: self.model.steps_to_deg(position_raw),
             position_raw,
             speed: self.model.raw_to_speed(u16_at(reg::PRESENT_SPEED)),
-            load_raw: u16_at(reg::PRESENT_LOAD),
+            load_raw,
+            load: self.model.decode_load(load_raw),
             voltage: b[at(reg::PRESENT_VOLTAGE)] as f32 / 10.0,
             temperature: b[at(reg::PRESENT_TEMPERATURE)],
             moving: b[at(reg::MOVING)] != 0,
-        })
+        }
+    }
+
+    /// SYNC_READ `len` bytes at `addr` from every servo in `ids` (STS only).
+    ///
+    /// Returns one block per ID, in order. The request is split so that no
+    /// reply is longer than [`SYNC_READ_MAX_REPLY`]. A servo that does not
+    /// answer makes the whole chunk time out; use [`Bus::read_positions_deg`]
+    /// or [`Bus::read_states`] to fall back to single reads in that case.
+    pub fn sync_read(&mut self, addr: u8, len: u8, ids: &[u8]) -> Result<Vec<Vec<u8>>> {
+        if !self.model.supports_sync_read() {
+            return Err(Error::Invalid(format!(
+                "{} servos do not support SYNC_READ",
+                self.model
+            )));
+        }
+        for &id in ids {
+            check_id(id)?;
+        }
+        let per_chunk = (SYNC_READ_MAX_REPLY / packet::sync_read_reply_len(1, len)).max(1);
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(per_chunk) {
+            let n =
+                packet::encode_sync_read(addr, len, chunk, &mut self.buf).map_err(|source| {
+                    Error::Protocol {
+                        id: BROADCAST_ID,
+                        source,
+                    }
+                })?;
+            let reply_len = packet::sync_read_reply_len(chunk.len(), len);
+            let rx = self.transport.transfer(&self.buf[..n], reply_len)?;
+            let mut blocks: Vec<Option<Vec<u8>>> = vec![None; chunk.len()];
+            let mut fault = None;
+            packet::decode_sync_read(&rx, chunk, len, |i, status| {
+                if status.error != 0 && fault.is_none() {
+                    fault = Some((status.id, status.error));
+                }
+                blocks[i] = Some(status.params.to_vec());
+            })
+            .map_err(|source| Error::Protocol {
+                id: BROADCAST_ID,
+                source,
+            })?;
+            if let Some((id, flags)) = fault {
+                return Err(Error::ServoFault { id, flags });
+            }
+            for (i, block) in blocks.into_iter().enumerate() {
+                out.push(block.ok_or(Error::Timeout { id: chunk[i] })?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Read the same block from several servos, with SYNC_READ where the model
+    /// supports it and single READs otherwise.
+    ///
+    /// If the sync read times out or comes back garbled (a missing servo, a
+    /// collision), every servo is read again one by one, so the error names
+    /// the servo that is actually at fault.
+    pub fn read_many(&mut self, addr: u8, len: u8, ids: &[u8]) -> Result<Vec<Vec<u8>>> {
+        if self.model.supports_sync_read() && ids.len() > 1 {
+            match self.sync_read(addr, len, ids) {
+                Ok(blocks) => return Ok(blocks),
+                Err(Error::Timeout { .. } | Error::Protocol { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        ids.iter().map(|&id| self.read(id, addr, len)).collect()
+    }
+
+    /// Present position of several servos, in degrees from the middle.
+    pub fn read_positions_deg(&mut self, ids: &[u8]) -> Result<Vec<f32>> {
+        let model = self.model;
+        Ok(self
+            .read_many(reg::PRESENT_POSITION, 2, ids)?
+            .into_iter()
+            .map(|b| model.steps_to_deg(model.decode_u16([b[0], b[1]])))
+            .collect())
+    }
+
+    /// [`Bus::read_state`] for several servos.
+    pub fn read_states(&mut self, ids: &[u8]) -> Result<Vec<ServoState>> {
+        let blocks = self.read_many(STATE_START, STATE_LEN, ids)?;
+        Ok(blocks.iter().map(|b| self.parse_state(b)).collect())
+    }
+
+    /// [`Bus::read_state`] for several servos with SYNC_READ only, no fallback
+    /// (STS only). Callers that track missing servos themselves use this.
+    pub fn sync_read_states(&mut self, ids: &[u8]) -> Result<Vec<ServoState>> {
+        let blocks = self.sync_read(STATE_START, STATE_LEN, ids)?;
+        Ok(blocks.iter().map(|b| self.parse_state(b)).collect())
+    }
+
+    /// Make a servo's present position its new middle (STS3215 only).
+    ///
+    /// This is the "middle position calibration" of Feetech's FD tool and
+    /// `SMS_STS::CalibrationOfs` in the SDK: writing 128 to the torque register
+    /// makes the servo store an offset so that it reads 2048 where it stands.
+    /// The offset lives in EEPROM and survives power cycles.
+    pub fn calibrate_middle(&mut self, id: u8) -> Result<()> {
+        check_id(id)?;
+        if !self.model.supports_middle_calibration() {
+            return Err(Error::Invalid(format!(
+                "{} servos cannot store a middle offset; use `ahand middle` to record it in the config instead",
+                self.model
+            )));
+        }
+        self.write(id, reg::TORQUE_ENABLE, &[model::CALIBRATE_MIDDLE])
     }
 
     /// Model number register (useful to tell SCS from STS servos).
@@ -383,6 +504,88 @@ mod tests {
         for servo in state.lock().unwrap().values() {
             assert_eq!(servo.mem[reg::TORQUE_ENABLE as usize], 1);
         }
+    }
+
+    #[test]
+    fn sync_read_matches_single_reads() {
+        let (mut bus, _) = sim(Model::Sts3215, &[1, 2, 3]);
+        for (id, deg) in [(1, -30.0), (2, 0.0), (3, 60.0)] {
+            bus.goto(id, deg, 5.0).unwrap();
+        }
+        let sync = bus.sync_read(reg::PRESENT_POSITION, 2, &[1, 2, 3]).unwrap();
+        for (i, id) in [1u8, 2, 3].iter().enumerate() {
+            assert_eq!(sync[i], bus.read(*id, reg::PRESENT_POSITION, 2).unwrap());
+        }
+        let degs = bus.read_positions_deg(&[1, 2, 3]).unwrap();
+        for (got, want) in degs.iter().zip([-30.0, 0.0, 60.0]) {
+            assert!((got - want).abs() <= Model::Sts3215.deg_per_step(), "{got}");
+        }
+    }
+
+    #[test]
+    fn sync_read_is_one_frame_on_sts() {
+        let (mut bus, s) = sim(Model::Sts3215, &[1, 2, 3, 4]);
+        s.clear_log();
+        bus.read_states(&[1, 2, 3, 4]).unwrap();
+        let log = s.sent();
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert_eq!(log[0][4], Instruction::SyncRead as u8);
+    }
+
+    #[test]
+    fn sync_read_splits_long_requests() {
+        let ids: Vec<u8> = (1..=40).collect();
+        let (mut bus, s) = sim(Model::Sts3215, &ids);
+        s.clear_log();
+        let states = bus.read_states(&ids).unwrap();
+        assert_eq!(states.len(), 40);
+        // 17-byte replies: 15 servos fit in 255 bytes, so 40 servos take 3 frames.
+        assert_eq!(s.sent().len(), 3);
+    }
+
+    #[test]
+    fn scs_reads_one_by_one() {
+        let (mut bus, s) = sim(Model::Scs0009, &[1, 2]);
+        assert!(matches!(
+            bus.sync_read(reg::PRESENT_POSITION, 2, &[1, 2]),
+            Err(Error::Invalid(_))
+        ));
+        s.clear_log();
+        assert_eq!(bus.read_positions_deg(&[1, 2]).unwrap().len(), 2);
+        assert!(s.sent().iter().all(|f| f[4] == Instruction::Read as u8));
+    }
+
+    #[test]
+    fn sync_read_falls_back_and_names_missing_servo() {
+        let (mut bus, _) = sim(Model::Sts3215, &[1, 3]);
+        assert!(matches!(
+            bus.read_positions_deg(&[1, 2, 3]),
+            Err(Error::Timeout { id: 2 })
+        ));
+    }
+
+    #[test]
+    fn calibrate_middle_recentres_sts_only() {
+        let (mut bus, _) = sim(Model::Sts3215, &[4]);
+        bus.goto(4, 50.0, 5.0).unwrap();
+        bus.calibrate_middle(4).unwrap();
+        assert!(bus.read_position_deg(4).unwrap().abs() < 1e-3);
+        let (mut scs, _) = sim(Model::Scs0009, &[4]);
+        assert!(matches!(scs.calibrate_middle(4), Err(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn state_has_signed_load() {
+        let (mut bus, s) = sim(Model::Sts3215, &[1]);
+        {
+            let state = s.state();
+            let mut servos = state.lock().unwrap();
+            let mem = &mut servos.get_mut(&1).unwrap().mem;
+            let raw = Model::Sts3215.encode_u16(0x0400 | 250);
+            mem[reg::PRESENT_LOAD as usize] = raw[0];
+            mem[reg::PRESENT_LOAD as usize + 1] = raw[1];
+        }
+        assert_eq!(bus.read_state(1).unwrap().load, -250);
     }
 
     #[test]

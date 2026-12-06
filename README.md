@@ -105,6 +105,11 @@ ahand -p COM5 -c hand.toml middle         # check: every finger at its middle
 ahand -p COM5 -c hand.toml finger-test index
 ```
 
+On the STS3215 (Enhanced) build you can also store the middle in each servo,
+as Feetech FD's middle calibration does: `ahand torque off`, hold the finger
+straight, then `ahand set-middle <id>` for both of its servos. The SCS0009
+cannot store an offset, so the original hand keeps using `calibrate`.
+
 `ahand config import-pollen r_hand.toml` converts a config from Pollen's
 AHControl tool. `ahand` reads `./hand.toml` when no `-c` is given.
 
@@ -112,7 +117,7 @@ AHControl tool. `ahand` reads `./hand.toml` when no `-c` is given.
 
 | `ahand` | Pollen |
 | --- | --- |
-| `set-id`, `set-baud`, `scan`, `info` | Feetech FD (Windows only) |
+| `set-id`, `set-baud`, `set-middle`, `scan`, `info` | Feetech FD (Windows only) |
 | `demo` | `AmazingHand_Demo.py`, `Amazing_Hand_Demo.ino` |
 | `pose <gesture>` | `OpenHand()`, `Victory()`, `Spread()` and friends |
 | `move index -35 35` | `Move_Index(-35, 35, MaxSpeed)` |
@@ -147,7 +152,7 @@ west flash
 | `shared/gestures.toml` | Gestures and the demo sequence |
 | `tools/gen_gestures.py` | Turns the TOML into the firmware's C table |
 | `config/` | Example hand configs |
-| `docs/` | Plan, wiring, firmware and desktop app notes |
+| `docs/` | Plan, wiring, firmware, desktop app and Feetech SDK notes |
 
 ## Tests
 

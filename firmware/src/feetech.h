@@ -32,6 +32,7 @@ enum ft_inst {
 	FT_WRITE = 0x03,
 	FT_REG_WRITE = 0x04,
 	FT_ACTION = 0x05,
+	FT_SYNC_READ = 0x82, /* STS series only */
 	FT_SYNC_WRITE = 0x83,
 };
 
@@ -44,6 +45,10 @@ enum ft_reg {
 	FT_REG_BAUD = 6,
 	FT_REG_MIN_ANGLE = 9,
 	FT_REG_MAX_ANGLE = 11,
+	FT_REG_CW_DEAD = 26,
+	FT_REG_CCW_DEAD = 27,
+	FT_REG_OFFSET = 31, /* STS only, 2 bytes, sign on bit 11 */
+	FT_REG_MODE = 33,   /* STS only: 0 position, 1 speed, 2 PWM, 3 step */
 	FT_REG_TORQUE = 40,
 	FT_REG_ACC = 41,
 	FT_REG_GOAL_POS = 42,
@@ -58,6 +63,10 @@ enum ft_reg {
 	FT_REG_MOVING = 66,
 	FT_REG_CURRENT = 69,
 };
+
+/* Written to FT_REG_TORQUE on an STS servo: make the present position the
+ * middle (SMS_STS::CalibrationOfs in Feetech's SDK). */
+#define FT_CALIBRATE_MIDDLE 128
 
 /* Negative return codes. */
 enum ft_err {
@@ -97,6 +106,28 @@ int ft_encode_write(uint8_t id, uint8_t inst, uint8_t addr, const uint8_t *data,
 int ft_encode_sync_write(uint8_t addr, uint8_t block_len, const uint8_t *ids,
 			 size_t n_ids, const uint8_t *data, uint8_t *out, size_t cap);
 
+/*
+ * SYNC_READ of `len` bytes at `addr` from each servo in `ids` (STS only):
+ * FF FF FE (n+4) 82 addr len ids... chk. Each servo answers with a normal
+ * status frame, in the order of `ids`.
+ */
+int ft_encode_sync_read(uint8_t addr, uint8_t len, const uint8_t *ids, size_t n_ids,
+			uint8_t *out, size_t cap);
+
+/* Reply bytes when all `n_ids` servos answer a SYNC_READ of `len` bytes. */
+size_t ft_sync_read_reply_len(size_t n_ids, uint8_t len);
+
+/* Called once per servo that answered, with its index in `ids`. */
+typedef void (*ft_sync_read_cb)(void *ctx, size_t index, const struct ft_status *st);
+
+/*
+ * Decode the replies to a SYNC_READ. Missing servos are skipped, but answers
+ * must follow the order of `ids` and carry `len` bytes. Returns the number of
+ * servos that answered, or a negative ft_err.
+ */
+int ft_decode_sync_read(const uint8_t *buf, size_t buf_len, const uint8_t *ids,
+			size_t n_ids, uint8_t len, ft_sync_read_cb cb, void *ctx);
+
 /* Length of the status reply to expect (0 when none is sent). */
 size_t ft_expected_reply_len(uint8_t id, uint8_t inst, uint8_t read_len);
 
@@ -110,7 +141,16 @@ int ft_decode_status(const uint8_t *buf, size_t len, struct ft_status *st);
 int ft_decode_reply(const uint8_t *buf, size_t len, uint8_t id, size_t n_params,
 		    struct ft_status *st);
 
+/* Sign-magnitude values (Feetech scs2Host / host2SCS). */
+int32_t ft_from_sign_magnitude(uint16_t raw, uint8_t sign_bit);
+uint16_t ft_to_sign_magnitude(int32_t v, uint8_t sign_bit);
+
 /* Servo model helpers. */
+bool ft_model_has_sync_read(enum ft_model m);
+/* Present position as signed steps (STS: sign on bit 15; SCS: 10-bit unsigned). */
+int32_t ft_decode_position(enum ft_model m, uint16_t raw);
+/* Present load in 0.1 % of max torque, sign on bit 10 for both families. */
+int16_t ft_decode_load(enum ft_model m, uint16_t raw);
 const char *ft_model_name(enum ft_model m);
 bool ft_model_parse(const char *s, enum ft_model *out);
 uint16_t ft_model_resolution(enum ft_model m);

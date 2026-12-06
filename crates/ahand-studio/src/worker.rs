@@ -837,13 +837,31 @@ impl Worker {
             .flat_map(|h| h.fingers.ids())
             .collect();
         let mut out = BTreeMap::new();
+        let mut live = Vec::with_capacity(ids.len());
         for id in ids {
-            if let Some(since) = self.missing_since.get(&id) {
-                if since.elapsed() < MISSING_RETRY {
+            match self.missing_since.get(&id) {
+                Some(since) if since.elapsed() < MISSING_RETRY => {
                     out.insert(id, None);
-                    continue;
                 }
+                _ => live.push(id),
             }
+        }
+        // STS3215 servos answer one SYNC_READ for the whole hand. If any of
+        // them is missing the frame times out, and the loop below finds which.
+        if h.bus().model().supports_sync_read() && live.len() > 1 {
+            match h.bus().sync_read_states(&live) {
+                Ok(states) => {
+                    self.stats.ok += live.len() as u64;
+                    for (id, s) in live.drain(..).zip(states) {
+                        self.missing_since.remove(&id);
+                        out.insert(id, Some(s));
+                    }
+                }
+                Err(e @ (Error::Serial(_) | Error::Io(_))) => return self.fail("read", e),
+                Err(_) => {}
+            }
+        }
+        for id in live {
             let Some(h) = &mut self.hands else { return };
             match h.bus().read_state(id) {
                 Ok(s) => {
