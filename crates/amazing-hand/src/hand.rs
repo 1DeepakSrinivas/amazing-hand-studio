@@ -1,5 +1,6 @@
 //! Finger-level control of one or two hands on a shared bus.
 
+use std::collections::BTreeMap;
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -220,11 +221,12 @@ impl Hands {
     }
 
     /// Read every servo's present position (degrees from the mechanical middle).
+    ///
+    /// STS3215 hands are read with one SYNC_READ; SCS0009 hands one servo at a time.
     pub fn read_positions(&mut self) -> Result<Vec<(u8, f32)>> {
         let ids = self.ids();
-        ids.into_iter()
-            .map(|id| Ok((id, self.bus.read_position_deg(id)?)))
-            .collect()
+        let degs = self.bus.read_positions_deg(&ids)?;
+        Ok(ids.into_iter().zip(degs).collect())
     }
 
     /// Store the current servo positions as the calibrated middle positions.
@@ -232,14 +234,11 @@ impl Hands {
     /// Same procedure as Pollen's `get_zeros`: torque off, the user places every
     /// finger straight in the middle, then the positions are read.
     pub fn capture_middle(&mut self) -> Result<()> {
+        let positions: BTreeMap<u8, f32> = self.read_positions()?.into_iter().collect();
         for idx in self.selected.clone() {
             for finger in FingerName::ALL {
                 let ids = self.config.hands[idx].fingers.get(finger).ids;
-                let mut mid = [0.0f32; 2];
-                for m in 0..2 {
-                    let deg = self.bus.read_position_deg(ids[m])?;
-                    mid[m] = (deg * 10.0).round() / 10.0;
-                }
+                let mid = ids.map(|id| (positions[&id] * 10.0).round() / 10.0);
                 self.config.hands[idx].fingers.get_mut(finger).middle_deg = mid;
             }
         }

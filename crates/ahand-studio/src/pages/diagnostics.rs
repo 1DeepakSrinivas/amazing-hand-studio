@@ -188,9 +188,7 @@ impl DiagnosticsPage {
                                 ui.monospace(format!("{:+7.1}°", s.position_deg))
                                     .on_hover_text(format!("Raw {}", s.position_raw));
                                 ui.monospace(format!("{:+5.2} rad/s", s.speed));
-                                let load = (s.load_raw & 0x3FF) as f32 / 10.0;
-                                let sign = if s.load_raw & 0x400 != 0 { "-" } else { "" };
-                                ui.monospace(format!("{sign}{load:.0}%"));
+                                ui.monospace(format!("{:.0}%", s.load as f32 / 10.0));
                                 ui.label(
                                     RichText::new(format!("{:.1} V", s.voltage)).monospace().color(
                                         if s.voltage < 4.0 { widgets::WARN } else { ui.visuals().text_color() },

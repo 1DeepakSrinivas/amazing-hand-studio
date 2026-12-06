@@ -36,7 +36,18 @@ pub mod reg {
     pub const MIN_ANGLE_LIMIT: u8 = 9;
     /// Maximum angle limit (2 bytes, EEPROM).
     pub const MAX_ANGLE_LIMIT: u8 = 11;
+    /// Clockwise dead band in steps (EEPROM).
+    pub const CW_DEAD: u8 = 26;
+    /// Counter-clockwise dead band in steps (EEPROM).
+    pub const CCW_DEAD: u8 = 27;
+    /// Position offset (2 bytes, sign on bit 11, EEPROM). STS only.
+    pub const OFFSET: u8 = 31;
+    /// Operating mode (EEPROM): 0 position, 1 wheel speed, 2 PWM, 3 step. STS only.
+    pub const MODE: u8 = 33;
     /// Torque enable: 0 off, 1 on (2 makes the SCS0009 compliant/free).
+    ///
+    /// On the STS series, writing [`super::CALIBRATE_MIDDLE`] here makes the
+    /// present position the new middle (2048) by updating the offset register.
     pub const TORQUE_ENABLE: u8 = 40;
     /// Acceleration (STS only).
     pub const ACCELERATION: u8 = 41;
@@ -62,6 +73,37 @@ pub mod reg {
     pub const MOVING: u8 = 66;
     /// Present current (2 bytes).
     pub const PRESENT_CURRENT: u8 = 69;
+}
+
+/// Value written to [`reg::TORQUE_ENABLE`] on an STS servo to make its present
+/// position the middle (`SMS_STS::CalibrationOfs` in Feetech's SDK).
+pub const CALIBRATE_MIDDLE: u8 = 128;
+
+/// Decode a sign-magnitude value whose sign is bit `sign_bit` (Feetech `scs2Host`).
+///
+/// Feetech registers that can be negative (STS positions, speed, load,
+/// current, offset) store the magnitude in the low bits and the sign in one
+/// higher bit, not in two's complement.
+pub fn from_sign_magnitude(raw: u16, sign_bit: u8) -> i32 {
+    let sign = 1u16 << sign_bit;
+    let magnitude = (raw & (sign - 1)) as i32;
+    if raw & sign != 0 {
+        -magnitude
+    } else {
+        magnitude
+    }
+}
+
+/// Encode `value` as sign-magnitude with the sign on bit `sign_bit` (Feetech
+/// `host2SCS`). The magnitude is clamped to what fits below the sign bit.
+pub fn to_sign_magnitude(value: i32, sign_bit: u8) -> u16 {
+    let sign = 1u16 << sign_bit;
+    let magnitude = value.unsigned_abs().min((sign - 1) as u32) as u16;
+    if value < 0 {
+        magnitude | sign
+    } else {
+        magnitude
+    }
 }
 
 /// Baud-rate codes written to [`reg::BAUD_RATE`] (Feetech `INST.h`).
@@ -154,6 +196,20 @@ impl Model {
         }
     }
 
+    /// True if the servo answers SYNC_READ.
+    ///
+    /// Feetech's SDK only implements it for the SMS/STS and HLS series; the
+    /// SCSCL series (SCS0009) has no sync read, so it is read one servo at a time.
+    pub fn supports_sync_read(self) -> bool {
+        matches!(self, Model::Sts3215)
+    }
+
+    /// True if the servo can store its present position as the middle
+    /// (see [`CALIBRATE_MIDDLE`]).
+    pub fn supports_middle_calibration(self) -> bool {
+        matches!(self, Model::Sts3215)
+    }
+
     /// Degrees per position step.
     pub fn deg_per_step(self) -> f32 {
         self.range_deg() / self.resolution() as f32
@@ -175,12 +231,27 @@ impl Model {
         (steps as f32 - self.center_step() as f32) * self.deg_per_step()
     }
 
-    /// Strip direction/sign bits that a model may set on position reads.
-    fn decode_position(self, raw: u16) -> u16 {
+    /// Decode a present-position register value into signed steps.
+    ///
+    /// The SCS0009 reports an unsigned 10-bit value. The STS3215 uses
+    /// sign-magnitude with the sign on bit 15 (`SMS_STS::ReadPos`), which shows
+    /// up when the offset or step mode pushes the position below 0.
+    pub fn decode_position(self, raw: u16) -> i32 {
         match self {
-            Model::Scs0009 => raw & 0x3FF,
-            Model::Sts3215 => raw & 0x7FFF,
+            Model::Scs0009 => (raw & 0x3FF) as i32,
+            Model::Sts3215 => from_sign_magnitude(raw, 15),
         }
+    }
+
+    /// Decode a present-load register value. The sign is on bit 10 for both
+    /// families; the magnitude is in 0.1 % of the maximum torque.
+    pub fn decode_load(self, raw: u16) -> i16 {
+        from_sign_magnitude(raw, 10) as i16
+    }
+
+    /// Decode a present-current register value (sign on bit 15).
+    pub fn decode_current(self, raw: u16) -> i16 {
+        from_sign_magnitude(raw, 15) as i16
     }
 
     /// Convert a speed in rad/s (the unit Pollen's Python demos use) to steps/s.
@@ -336,6 +407,43 @@ mod tests {
     fn goal_block_layout() {
         let b = Model::Scs0009.goal_block(0.0, 0.0);
         assert_eq!(b, [0x01, 0xFF, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn sign_magnitude_matches_sdk() {
+        assert_eq!(from_sign_magnitude(0x8005, 15), -5);
+        assert_eq!(from_sign_magnitude(0x0005, 15), 5);
+        assert_eq!(from_sign_magnitude(0x0405, 10), -5);
+        assert_eq!(to_sign_magnitude(-5, 15), 0x8005);
+        assert_eq!(to_sign_magnitude(5, 10), 5);
+        assert_eq!(to_sign_magnitude(-5000, 10), 0x07FF);
+        for v in [-1023, -1, 0, 1, 1023] {
+            assert_eq!(from_sign_magnitude(to_sign_magnitude(v, 10), 10), v);
+        }
+    }
+
+    #[test]
+    fn sts_position_keeps_its_sign() {
+        // Raw 0x800A is -10 steps, not +10 (the old mask dropped the sign).
+        assert_eq!(Model::Sts3215.decode_position(0x800A), -10);
+        let deg = Model::Sts3215.steps_to_deg(0x800A);
+        assert!(close(deg, (-10.0 - 2048.0) * 360.0 / 4096.0, 1e-3), "{deg}");
+        assert_eq!(Model::Scs0009.decode_position(0xFC00 | 511), 511);
+    }
+
+    #[test]
+    fn load_and_current_signs() {
+        assert_eq!(Model::Scs0009.decode_load(0x0400 | 300), -300);
+        assert_eq!(Model::Sts3215.decode_load(300), 300);
+        assert_eq!(Model::Sts3215.decode_current(0x8000 | 12), -12);
+    }
+
+    #[test]
+    fn capabilities() {
+        assert!(Model::Sts3215.supports_sync_read());
+        assert!(!Model::Scs0009.supports_sync_read());
+        assert!(Model::Sts3215.supports_middle_calibration());
+        assert!(!Model::Scs0009.supports_middle_calibration());
     }
 
     #[test]

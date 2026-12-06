@@ -109,3 +109,26 @@ fn calibrate_writes_config() {
         .contains("middle_deg"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn reads_sts_hand_with_sync_read() {
+    ahand()
+        .args(["--sim", "--model", "STS3215", "read"])
+        .assert()
+        .success()
+        .stdout(contains("servo   8:"));
+}
+
+#[test]
+fn set_middle_needs_sts() {
+    ahand()
+        .args(["--sim", "--model", "STS3215", "set-middle", "2"])
+        .assert()
+        .success()
+        .stdout(contains("now reads 0.0 deg"));
+    ahand()
+        .args(["--sim", "set-middle", "2"])
+        .assert()
+        .failure()
+        .stderr(contains("cannot store a middle offset"));
+}

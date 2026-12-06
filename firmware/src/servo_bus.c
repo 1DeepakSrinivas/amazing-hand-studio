@@ -230,3 +230,57 @@ int servo_write_u8(uint8_t id, uint8_t addr, uint8_t v)
 {
 	return servo_write(id, addr, &v, 1);
 }
+
+struct sync_ctx {
+	uint8_t *out;
+	uint8_t *answered;
+	uint8_t len;
+	size_t base;
+};
+
+static void sync_store(void *arg, size_t index, const struct ft_status *st)
+{
+	struct sync_ctx *c = arg;
+	size_t i = c->base + index;
+
+	memcpy(&c->out[i * c->len], st->params, c->len);
+	c->answered[i] = 1;
+}
+
+int servo_sync_read(uint8_t addr, uint8_t len, const uint8_t *ids, size_t n_ids,
+		    uint8_t *out, uint8_t *answered)
+{
+	size_t per_chunk = (FT_MAX_FRAME - 4) / ft_sync_read_reply_len(1, len);
+	int total = 0;
+
+	if (per_chunk == 0) {
+		return -EINVAL;
+	}
+	memset(answered, 0, n_ids);
+	for (size_t base = 0; base < n_ids; base += per_chunk) {
+		size_t n = MIN(per_chunk, n_ids - base);
+		uint8_t tx[FT_MAX_FRAME];
+		uint8_t rx[FT_MAX_FRAME];
+		int flen = ft_encode_sync_read(addr, len, &ids[base], n, tx, sizeof(tx));
+
+		if (flen < 0) {
+			return flen;
+		}
+		int got = servo_bus_xfer(tx, (size_t)flen, rx, ft_sync_read_reply_len(n, len));
+
+		if (got < 0) {
+			return got;
+		}
+		struct sync_ctx c = {.out = out, .answered = answered, .len = len, .base = base};
+		int r = ft_decode_sync_read(rx, (size_t)got, &ids[base], n, len, sync_store, &c);
+
+		/* A cut-off last frame only means a servo went quiet mid-reply. */
+		if (r < 0 && r != FT_E_TRUNCATED) {
+			return r;
+		}
+		for (size_t i = 0; i < n; i++) {
+			total += answered[base + i];
+		}
+	}
+	return total;
+}

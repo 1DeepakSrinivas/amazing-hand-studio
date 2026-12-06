@@ -19,4 +19,11 @@ It builds on the following work:
   Reference for the Feetech protocol, instruction set and baud-rate codes.
   No code was copied.
 
+- Feetech FTServo SDKs (MIT)
+  https://gitee.com/ftservo (FTServo_Rust, FTServo_Python, FTServo_Arduino,
+  FTServo_Linux, FTServo_stm32HAL)
+  Reference for SYNC_READ, sign-magnitude register values and the STS middle
+  calibration (write 128 to the torque register). The logic was reimplemented
+  here; no SDK source was copied. See docs/FEETECH.md.
+
 - Zephyr RTOS (Apache-2.0), used by the firmware.

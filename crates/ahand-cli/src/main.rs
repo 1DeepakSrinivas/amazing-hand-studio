@@ -102,6 +102,12 @@ enum Cmd {
     SetId { old: u8, new: u8 },
     /// Change a servo's baud rate (stored in EEPROM).
     SetBaud { id: u8, baud: u32 },
+    /// Make a servo's present position its middle, stored in the servo (STS3215 only).
+    ///
+    /// Same as the middle-position calibration in Feetech's FD tool. Turn torque
+    /// off, put the finger straight, then run this. SCS0009 servos cannot store
+    /// an offset; use `ahand calibrate` to record middles in the config instead.
+    SetMiddle { id: u8 },
     /// Lock a servo's EEPROM.
     Lock { id: u8 },
     /// Unlock a servo's EEPROM.
@@ -326,12 +332,12 @@ fn run(cli: Cli) -> Result<()> {
                 let bus = hands.bus();
                 match (bus.read_model_number(id), bus.read_firmware(id), bus.read_state(id)) {
                     (Ok(model), Ok((maj, min)), Ok(s)) => println!(
-                        "servo {id:>3}: model {model:>5}  fw {maj}.{min}  pos {:>7.1} deg ({:>4})  {:>4.1} V  {:>3} C  load {}  {}",
+                        "servo {id:>3}: model {model:>5}  fw {maj}.{min}  pos {:>7.1} deg ({:>4})  {:>4.1} V  {:>3} C  load {:>+6.1} %  {}",
                         s.position_deg,
                         s.position_raw,
                         s.voltage,
                         s.temperature,
-                        s.load_raw,
+                        s.load as f32 / 10.0,
                         if s.moving { "moving" } else { "still" }
                     ),
                     (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => println!("servo {id:>3}: {e}"),
@@ -345,6 +351,15 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::SetBaud { id, baud } => {
             hands.bus().change_baud(*id, *baud)?;
             println!("servo {id} now talks at {baud} baud. Reopen with --baud {baud}, then run `ahand lock {id}`.");
+        }
+        Cmd::SetMiddle { id } => {
+            hands.bus().calibrate_middle(*id)?;
+            // The servo writes its offset to EEPROM; give it time before reading.
+            std::thread::sleep(Duration::from_millis(50));
+            println!(
+                "servo {id}: middle stored, now reads {:.1} deg",
+                hands.bus().read_position_deg(*id)?
+            );
         }
         Cmd::Lock { id } => {
             hands.bus().set_eeprom_lock(*id, true)?;
@@ -370,10 +385,22 @@ fn run(cli: Cli) -> Result<()> {
             );
         }
         Cmd::Read { ids } => {
-            for id in ids_or_all(&hands, ids) {
-                match hands.bus().read_position_deg(id) {
-                    Ok(d) => println!("servo {id:>3}: {d:>7.1} deg"),
-                    Err(e) => println!("servo {id:>3}: {e}"),
+            let ids = ids_or_all(&hands, ids);
+            // One SYNC_READ on STS3215; if any servo fails, read one by one to
+            // show which.
+            match hands.bus().read_positions_deg(&ids) {
+                Ok(degs) => {
+                    for (id, d) in ids.iter().zip(degs) {
+                        println!("servo {id:>3}: {d:>7.1} deg");
+                    }
+                }
+                Err(_) => {
+                    for id in ids {
+                        match hands.bus().read_position_deg(id) {
+                            Ok(d) => println!("servo {id:>3}: {d:>7.1} deg"),
+                            Err(e) => println!("servo {id:>3}: {e}"),
+                        }
+                    }
                 }
             }
         }
