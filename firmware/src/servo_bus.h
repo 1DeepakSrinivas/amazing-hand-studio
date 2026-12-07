@@ -4,6 +4,7 @@
 #ifndef AH_SERVO_BUS_H
 #define AH_SERVO_BUS_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -20,6 +21,26 @@ uint32_t servo_bus_timeout_ms(void);
  * Returns the number of bytes received (may be less than rx_len), or < 0.
  */
 int servo_bus_xfer(const uint8_t *tx, size_t tx_len, uint8_t *rx, size_t rx_len);
+
+/* What `servo_bus_line_probe` saw on the RX pin (D7). */
+struct servo_line_stats {
+	bool idle_high;      /* RX level just before sending */
+	bool end_high;       /* RX level at the end of the window */
+	uint32_t samples;    /* pin reads in the window */
+	uint32_t low_samples;
+	uint32_t falls;      /* high-to-low edges: start bits and 0 bits */
+	uint32_t first_fall_us; /* from the end of sending to the first edge */
+	uint32_t window_us;
+	uint32_t rx_bytes;   /* bytes the UART received in the same window */
+};
+
+/*
+ * Send `tx` (may be empty), then read the RX pin directly for `window_us`
+ * and count what arrives, beside the UART. Tells a silent line apart from
+ * a reply the UART fails to receive. -ENOTSUP when CONFIG_AHAND_RX_PIN < 0.
+ */
+int servo_bus_line_probe(const uint8_t *tx, size_t tx_len, uint32_t window_us,
+			 struct servo_line_stats *st);
 
 /* Protocol helpers. Return 0 on success, -ETIMEDOUT, -EIO, or a ft_err code. */
 int servo_ping(uint8_t id);
