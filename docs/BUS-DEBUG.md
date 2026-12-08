@@ -45,6 +45,79 @@ byte that comes back, then say what the bytes amount to:
 A PING to ID 1 is `ff ff 01 02 01 fb`. A healthy reply from servo 1 is
 `ff ff 01 02 00 fc`.
 
+## Step 0: what the board does, and four checks on the line
+
+Seeed's schematic for the board (v1.0, sheet 3, "Driver") settles three
+things the wiki pages contradict each other on:
+
+- **No echo, by design.** D6 (TX) drives a PNP transistor (Q1) that makes
+  TXEN. While TX is low, TXEN is high: the 74LVC1G126 (U4) drives Data and
+  the 74LVC1G125 (U5) that feeds D7 is switched off. D7 has a 10k pull-up
+  (R6), so it stays high while the XIAO sends. Missing echo is normal and
+  says nothing about the fault. Only the servo's reply, after TX goes idle,
+  reaches D7.
+- **The back pads (JP1, JP2) join the board's USB chip (CH343P) to D7 and
+  D6.** The CH343P runs from the XIAO's 3V3 even with no USB cable, and its
+  TXD idles high. With the pads bridged it fights the XIAO's TX on D6. Keep
+  them open with a XIAO plugged in.
+- **The front jumper (J4) only joins the board's own USB 3.3 V regulator to
+  the 3V3 rail.** With a XIAO plugged in, the XIAO powers that rail
+  (pin 12), so the jumper makes no difference either way.
+
+Also from the schematic: DC IN feeds the servos directly and a 5 V converter
+that powers the XIAO's 5V pin. Without DC IN the servos have no power at
+all, even though the XIAO still runs from your computer's USB.
+
+With DC IN on, the XIAO plugged in and the firmware running, measure to GND
+with a multimeter. Test points TP8 and TP9 are labelled on the board.
+
+| Point | Healthy idle | If not |
+| --- | --- | --- |
+| Servo connector, power pin | your DC IN voltage (5 to 7.4 V for SCS0009) | no servo power: nothing can answer |
+| TP9 (Data) | about 3.3 V | near 0 V: an unpowered servo or a short holds the bus low |
+| TP8 (TXEN) | near 0 V | near 3.3 V: TXEN is stuck, U5 is off and D7 can never hear a reply. Check that D6 idles high |
+| D7 on the XIAO | about 3.3 V | near 0 V: U5 holds D7 low (see TP9) |
+
+Then the ground-tap test, which needs no meter and no flash. Run
+`ahand --via nrf sniff --id 99 --window-ms 5000` (a ping to an empty ID, so
+the XIAO just listens for 5 seconds) and, while it listens, touch the servo connector's Data pin to
+GND a few times with a jumper wire, servos unplugged. Each tap pulls Data
+low, U5 passes it to D7, and the UART should report bytes (usually `00`).
+Bytes mean the board's whole receive path and the XIAO's UART work, so the
+fault is on the servo side (power, ID, baud). No bytes means the receive
+path or the XIAO's UART is at fault; `ah rxline` (below) tells which.
+
+### `ah rxline`: the pin and the UART side by side
+
+New in this branch (needs a flash). `ah rxline 1` pings ID 1, then reads D7
+directly for 2 ms while the UART also listens, and prints both counts with
+a verdict:
+
+```
+ahand --via nrf fw ah rxline 1
+ahand --via nrf fw ah rxline 254 5000
+```
+
+- "nothing reached D7": no servo answered, or TXEN is stuck (check TP8).
+- "D7 is held low": Data is held low (check DC IN and TP9).
+- "bits reached D7 but the UART got nothing": the XIAO's UART is the fault.
+  On the nRF54L15, build with uart00 (below).
+- "bits reached D7 and the UART received them": the bus works; read the
+  bytes with `ahand sniff`.
+
+### The uart00 build (XIAO nRF54L15 only)
+
+D6 and D7 are P2.08 and P2.07, on the nRF54L15's MCU-domain port. The
+firmware uses uart21, which reaches those pins only across power domains in
+Constant Latency mode. uarte00 lists P2.07 as RXD and P2.08 as TXD among its
+own pins and needs no cross-domain setup. To try it:
+
+```
+scripts/build.sh -- -DEXTRA_DTC_OVERLAY_FILE=boards/extra/xiao_nrf54l15_uart00.overlay
+```
+
+This overlay is untested on hardware and was not built here.
+
 ## Step 1: sniff through the XIAO, as wired now
 
 No hardware change. XIAO on the driver board, servo supply on.
@@ -208,6 +281,10 @@ The older `ahand` and firmware made a talking bus look dead or broken:
   long sync-read replies short. It now prints a whole frame (needs a reflash).
 
 ## Sources
+
+- Seeed, Bus Servo Driver Board schematic v1.0 (KiCad, 2025-02-25): https://files.seeedstudio.com/wiki/bus_servo_driver_board/202004237_Servo_Driver_Board_for_Seeed_Studio_XIAO_SCH_PDF_250225.pdf
+- Nordic, nRF54L15 datasheet, pin assignments and cross power-domain use: https://docs.nordicsemi.com/r/bundle/ps_nrf54l15/page/chapters/pin.html-dedicated_pins
+- Nordic DevZone, uart21 on P2.07/P2.08 with no RX: https://devzone.nordicsemi.com/f/nordic-q-a/119841/nrf54l15-pdk-trying-to-use-pin2-07-pin2-08-with-uarte-instance-uart21-but-get-framing-error/527730
 
 - Seeed wiki, Bus Servo Driver Board: https://wiki.seeedstudio.com/bus_servo_driver_board/
 - Seeed forum, "Issues with Bus Servo Driver board & SCS0009" (same kit; two

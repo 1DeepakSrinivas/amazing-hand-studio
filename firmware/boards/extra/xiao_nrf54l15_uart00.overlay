@@ -1,0 +1,58 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * Optional: run the servo bus on uart00 instead of uart21 (XIAO nRF54L15).
+ *
+ * D6 (P2.08) and D7 (P2.07) sit on port P2, in the MCU power domain.
+ * uart21 lives in the peripheral domain and reaches P2 only across
+ * domains, in Constant Latency mode; Nordic DevZone has reports of RX on
+ * P2.07 staying silent that way. uarte00 is in the same domain as P2 and
+ * lists P2.07 as RXD and P2.08 as TXD among its dedicated pins, so it
+ * needs no cross-domain setup.
+ *
+ * Build with:
+ *   scripts/build.sh -- -DEXTRA_DTC_OVERLAY_FILE=boards/extra/xiao_nrf54l15_uart00.overlay
+ *
+ * uarte00 shares its instance with spi00, so spi00 is switched off here.
+ */
+
+/ {
+	aliases {
+		servo-uart = &uart00;
+	};
+};
+
+&pinctrl {
+	ahand_uart00_default: ahand_uart00_default {
+		group1 {
+			psels = <NRF_PSEL(UART_TX, 2, 8)>;
+		};
+		group2 {
+			psels = <NRF_PSEL(UART_RX, 2, 7)>;
+			bias-pull-up;
+		};
+	};
+
+	ahand_uart00_sleep: ahand_uart00_sleep {
+		group1 {
+			psels = <NRF_PSEL(UART_TX, 2, 8)>,
+				<NRF_PSEL(UART_RX, 2, 7)>;
+			low-power-enable;
+		};
+	};
+};
+
+&uart21 {
+	status = "disabled";
+};
+
+&spi00 {
+	status = "disabled";
+};
+
+&uart00 {
+	status = "okay";
+	current-speed = <1000000>;
+	pinctrl-0 = <&ahand_uart00_default>;
+	pinctrl-1 = <&ahand_uart00_sleep>;
+	pinctrl-names = "default", "sleep";
+};

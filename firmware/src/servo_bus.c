@@ -2,8 +2,9 @@
 /*
  * Servo bus on the XIAO's D6 (TX) and D7 (RX): uart21 on the nRF54L15, uart0
  * on the nRF52840. Wired to the Seeed Bus Servo Driver Board in UART mode
- * (back pads open, see docs/WIRING.md). Whether that board echoes TX bytes is
- * not confirmed; set CONFIG_AHAND_BUS_ECHO if `ahand sniff` shows an echo.
+ * (back pads open, see docs/WIRING.md). Per Seeed's schematic that board
+ * switches its RX buffer off while TX is low, so it does not echo; set
+ * CONFIG_AHAND_BUS_ECHO only for an adapter that does.
  */
 
 #include "servo_bus.h"
@@ -16,6 +17,10 @@
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/ring_buffer.h>
+
+#if CONFIG_AHAND_RX_PIN >= 0
+#include <hal/nrf_gpio.h>
+#endif
 
 LOG_MODULE_REGISTER(servo_bus, CONFIG_AHAND_LOG_LEVEL);
 
@@ -155,6 +160,70 @@ int servo_bus_xfer(const uint8_t *tx, size_t tx_len, uint8_t *rx, size_t rx_len)
 
 	k_mutex_unlock(&bus_lock);
 	return (int)got;
+}
+
+int servo_bus_line_probe(const uint8_t *tx, size_t tx_len, uint32_t window_us,
+			 struct servo_line_stats *st)
+{
+#if CONFIG_AHAND_RX_PIN < 0
+	ARG_UNUSED(tx);
+	ARG_UNUSED(tx_len);
+	ARG_UNUSED(window_us);
+	ARG_UNUSED(st);
+	return -ENOTSUP;
+#else
+	const uint32_t pin = CONFIG_AHAND_RX_PIN;
+	const uint64_t hz = sys_clock_hw_cycles_per_sec();
+	const uint32_t span = (uint32_t)((uint64_t)window_us * hz / 1000000U);
+
+	memset(st, 0, sizeof(*st));
+	st->window_us = window_us;
+
+	k_mutex_lock(&bus_lock, K_FOREVER);
+	flush_rx();
+	st->idle_high = nrf_gpio_pin_read(pin) != 0;
+	for (size_t i = 0; i < tx_len; i++) {
+		uart_poll_out(uart, tx[i]);
+	}
+
+	/*
+	 * Busy-read the pin. The UART keeps receiving through its interrupt
+	 * at the same time, so the two counts can be compared. The clock is
+	 * read once per 16 pin reads to keep the sampling fast; the sample
+	 * rate is reported so a short pulse that slipped between reads can
+	 * be judged.
+	 */
+	const uint32_t start = k_cycle_get_32();
+	uint32_t now = start;
+	uint32_t prev = nrf_gpio_pin_read(pin);
+
+	while ((uint32_t)(now - start) < span) {
+		for (int k = 0; k < 16; k++) {
+			uint32_t v = nrf_gpio_pin_read(pin);
+
+			st->samples++;
+			if (!v) {
+				st->low_samples++;
+				if (prev) {
+					if (st->falls == 0) {
+						uint32_t c = k_cycle_get_32() - start;
+
+						st->first_fall_us = (uint32_t)((uint64_t)c * 1000000U / hz);
+					}
+					st->falls++;
+				}
+			}
+			prev = v;
+		}
+		now = k_cycle_get_32();
+	}
+	st->end_high = prev != 0;
+	/* Let the last byte's interrupt land before counting. */
+	k_busy_wait(50);
+	st->rx_bytes = ring_buf_size_get(&rx_ring);
+	k_mutex_unlock(&bus_lock);
+	return 0;
+#endif
 }
 
 int servo_send(const uint8_t *frame, size_t len)

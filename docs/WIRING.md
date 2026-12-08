@@ -14,20 +14,20 @@ directly.
 
 ## Mode: UART (XIAO drives the bus)
 
-The board has two modes, set by a 2-pin jumper on the front and solder-jumper
-pads on the back. The Seeed wiki pages contradict each other about the front
-jumper, so this table follows Seeed support and a confirmed working setup on
-Seeed's forum rather than the wiki text:
+The board has two modes. Seeed's wiki pages contradict each other about the
+front jumper; the schematic (v1.0) settles it:
 
-| Mode | Front 2-pin header | Back solder-jumper pads | Who talks to the servos |
+| Mode | Back pads JP1, JP2 | Front jumper J4 | Who talks to the servos |
 | --- | --- | --- | --- |
-| USB (as shipped) | jumper cap fitted | bridged | a computer on the board's USB port |
-| UART | jumper cap fitted (try removed if it fails) | open, no bridge | the XIAO plugged into the board |
+| USB (as shipped) | bridged | fitted | a computer on the board's USB port |
+| UART | open, no bridge | either way | the XIAO plugged into the board |
 
-The board ships in USB mode. In USB mode the board's USB serial chip stays
-connected to the servo lines, so a XIAO plugged in on top shares the wire
-with it and may hear nothing back. For the firmware in this repo, open the
-back pads. If the servos still do not answer, follow `docs/BUS-DEBUG.md`.
+JP1 and JP2 join the board's USB serial chip (CH343P) to D7 and D6. That
+chip runs from the XIAO's 3V3 even without a USB cable, and its TX idles
+high, so bridged pads fight the XIAO's TX. J4 only joins the board's own USB
+3.3 V regulator to the 3V3 rail, which the XIAO powers anyway. For the
+firmware in this repo, open the back pads. If the servos still do not
+answer, follow `docs/BUS-DEBUG.md`.
 
 ## Signals
 
@@ -41,14 +41,14 @@ shown on the silkscreen. No extra wires are needed. If you wire it by hand:
 | GND | GND | | GND |
 
 The bus runs at 1,000,000 baud, 8N1, which is the servos' factory setting and
-the rate in Seeed's examples. Whether the board echoes the XIAO's own bytes
-back is not confirmed: Seeed does not document it, and one forum user saw an
-echo in UART mode. `ahand sniff` shows it either way.
+the rate in Seeed's examples. The board does not echo the XIAO's own bytes:
+while D6 sends, the buffer that feeds D7 is switched off and D7 sits high.
+Only the servo's reply reaches D7.
 
 ## Power
 
 - The Driver Board's DC IN jack (5.5 x 2.1 mm) takes 5 to 12 V and feeds the
-  servos directly. Match the supply to your servos:
+  servos directly, and a 5 V converter that powers the XIAO's 5V pin. Match the supply to your servos:
   - SCS0009 (original Amazing Hand): use 5 V. Do not use 9 V or 12 V.
   - STS3215: check the label, they come in 7.4 V and 12 V versions.
 - Plan on at least 2 A per hand. Eight servos closing a fist draw far more than

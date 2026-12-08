@@ -237,6 +237,71 @@ static int cmd_ping(const struct shell *sh, size_t argc, char **argv)
 	return 0;
 }
 
+/*
+ * ah rxline <id|-> [us]: ping `id` (or send nothing with `-`), then read the
+ * RX pin (D7) directly for `us` microseconds and compare what the pin saw
+ * with what the UART received. The driver board blocks its own echo, so a
+ * healthy line shows nothing while sending and the servo's reply after.
+ */
+static int cmd_rxline(const struct shell *sh, size_t argc, char **argv)
+{
+	uint8_t f[8];
+	int n = 0;
+	long us = 2000;
+	struct servo_line_stats st;
+
+	if (strcmp(argv[1], "-") != 0) {
+		uint8_t id;
+
+		if (!parse_id(argv[1], &id)) {
+			return FAIL(sh, "bad id");
+		}
+		n = ft_encode(id, FT_PING, NULL, 0, f, sizeof(f));
+		if (n < 0) {
+			return FAIL(sh, "%s", errstr(n));
+		}
+	}
+	if (argc > 2 && !parse_long(argv[2], 100, 10000000, &us)) {
+		return FAIL(sh, "window must be 100 to 10000000 us");
+	}
+	int err = servo_bus_line_probe(f, (size_t)n, (uint32_t)us, &st);
+
+	if (err) {
+		return FAIL(sh, "%s", errstr(err));
+	}
+	shell_print(sh, "D7 before: %s, after: %s", st.idle_high ? "high" : "LOW",
+		    st.end_high ? "high" : "LOW");
+	shell_print(sh, "%u pin reads in %u us (about %u per us), %u low",
+		    st.samples, st.window_us, st.samples / MAX(st.window_us, 1U),
+		    st.low_samples);
+	if (st.falls) {
+		shell_print(sh, "%u falling edges, the first %u us after sending",
+			    st.falls, st.first_fall_us);
+	} else {
+		shell_print(sh, "no falling edges");
+	}
+	shell_print(sh, "UART received %u byte(s) in the same window", st.rx_bytes);
+
+	if (st.samples && st.low_samples == st.samples) {
+		shell_print(sh, "verdict: D7 is held low. Something drives the board's "
+			    "RX buffer low: a servo without power on the Data line, a "
+			    "short, or a buffer fault. Check DC IN and the Data line.");
+	} else if (st.falls == 0 && st.low_samples == 0) {
+		shell_print(sh, "verdict: nothing reached D7. Either no servo answered "
+			    "(power, ID, baud) or the board's RX buffer is switched off "
+			    "(TXEN, test point TP8, stuck high). See docs/BUS-DEBUG.md.");
+	} else if (st.rx_bytes == 0) {
+		shell_print(sh, "verdict: bits reached D7 but the UART got nothing. "
+			    "The XIAO's UART setup is at fault, not the board or the "
+			    "servos. Try the uart00 build.");
+	} else {
+		shell_print(sh, "verdict: bits reached D7 and the UART received them. "
+			    "Read them with ah xfer or ahand sniff.");
+	}
+	OK(sh, "rxline");
+	return 0;
+}
+
 static int cmd_scan(const struct shell *sh, size_t argc, char **argv)
 {
 	long from = 1, to = 30;
@@ -690,6 +755,8 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_ah,
 	SHELL_CMD_ARG(timeout, NULL, "[ms]: reply timeout", cmd_timeout, 1, 1),
 	SHELL_CMD_ARG(model, NULL, "[SCS0009|STS3215]: servo model", cmd_model, 1, 1),
 	SHELL_CMD_ARG(ping, NULL, "<id>", cmd_ping, 2, 0),
+	SHELL_CMD_ARG(rxline, NULL, "<id|-> [us]: watch the RX pin (D7) after a ping",
+		      cmd_rxline, 2, 1),
 	SHELL_CMD_ARG(scan, NULL, "[from] [to]: list answering IDs", cmd_scan, 1, 2),
 	SHELL_CMD_ARG(read, NULL, "<id>: position, load, voltage, temperature", cmd_read, 2, 0),
 	SHELL_CMD_ARG(setid, NULL, "<old> <new>: change a servo ID", cmd_setid, 3, 0),
