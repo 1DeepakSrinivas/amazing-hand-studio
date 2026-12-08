@@ -167,6 +167,8 @@ pub type SimState = Arc<Mutex<BTreeMap<u8, SimServo>>>;
 #[derive(Clone)]
 pub struct SimBus {
     state: SimState,
+    /// Extra servos hiding behind an ID (several servos sharing one ID).
+    twins: Arc<Mutex<BTreeMap<u8, usize>>>,
     /// Every frame sent, in order (for tests).
     pub log: Arc<Mutex<Vec<Vec<u8>>>>,
 }
@@ -180,8 +182,38 @@ impl SimBus {
             .collect();
         Self {
             state: Arc::new(Mutex::new(servos)),
+            twins: Arc::default(),
             log: Arc::default(),
         }
+    }
+
+    /// Hide `extra` more servos behind `id`, as when several factory-new
+    /// servos (all ID 1) are on the bus at once.
+    ///
+    /// They follow every write sent to `id` (and broadcast writes), so they
+    /// move together and change ID together. Their replies overlap the real
+    /// one, so whatever they send back is garbled, as on a real bus.
+    pub fn add_twins(&self, id: u8, extra: usize) {
+        let mut twins = self.twins.lock().expect("sim twins");
+        if extra == 0 {
+            twins.remove(&id);
+        } else {
+            twins.insert(id, extra);
+        }
+    }
+
+    /// Mangle a reply the way overlapping replies from servos sharing an ID do.
+    fn collide(reply: Vec<u8>) -> Vec<u8> {
+        if reply.is_empty() {
+            return reply;
+        }
+        // Two transmitters out of step by a fraction of a bit: the line reads
+        // as the AND of both, shifted. Model that as each byte ANDed with its
+        // neighbour, plus a stray trailing byte.
+        let mut out: Vec<u8> = reply.windows(2).map(|w| w[0] & (w[1] | 0x0F)).collect();
+        out.push(reply[reply.len() - 1] ^ 0x5A);
+        out.push(0x00);
+        out
     }
 
     /// Make servos travel at the commanded speed instead of jumping to the goal.
@@ -214,6 +246,7 @@ impl SimBus {
         let mut servos = self.state.lock().expect("sim lock");
         let realistic = servos.values().next().map(|s| s.realistic).unwrap_or(false);
         servos.clear();
+        self.twins.lock().expect("sim twins").clear();
         for id in ids {
             let mut s = SimServo::new(model, id);
             s.realistic = realistic;
@@ -295,16 +328,29 @@ impl SimBus {
                 out
             }
             _ if id == packet::BROADCAST_ID => {
+                let mut twins = self.twins.lock().expect("sim twins");
                 if inst == Instruction::Ping as u8 {
-                    // Lowest ID wins the bus, as on real hardware.
-                    servos
-                        .keys()
-                        .next()
-                        .map(|first| Self::reply(*first, &[]))
-                        .unwrap_or_default()
+                    // Every servo answers a broadcast PING. One servo gives a
+                    // clean reply; more than one talk over each other.
+                    let count = servos.len() + twins.values().sum::<usize>();
+                    match servos.keys().next() {
+                        Some(first) if count == 1 => Self::reply(*first, &[]),
+                        Some(first) => Self::collide(Self::reply(*first, &[])),
+                        None => Vec::new(),
+                    }
                 } else {
-                    for s in servos.values_mut() {
-                        apply(s, inst, params);
+                    let mut moved = Vec::new();
+                    for (old, s) in servos.iter_mut() {
+                        if let Some(new_id) = apply(s, inst, params).filter(|n| n != old) {
+                            moved.push((*old, new_id));
+                        }
+                    }
+                    for (old, new_id) in moved {
+                        let s = servos.remove(&old).expect("present");
+                        servos.insert(new_id, s);
+                        if let Some(n) = twins.remove(&old) {
+                            twins.insert(new_id, n);
+                        }
                     }
                     Vec::new()
                 }
@@ -313,7 +359,9 @@ impl SimBus {
                 let Some(servo) = servos.get_mut(&id) else {
                     return Vec::new();
                 };
-                match inst {
+                let mut twins = self.twins.lock().expect("sim twins");
+                let shared = twins.contains_key(&id);
+                let reply = match inst {
                     0x01 => Self::reply(id, &[]),
                     0x02 if params.len() == 2 => {
                         let (a, n) = (params[0] as usize, params[1] as usize);
@@ -326,9 +374,17 @@ impl SimBus {
                         if let Some(new_id) = new_id.filter(|n| *n != id) {
                             let s = servos.remove(&id).expect("present");
                             servos.insert(new_id, s);
+                            if let Some(n) = twins.remove(&id) {
+                                twins.insert(new_id, n);
+                            }
                         }
                         reply
                     }
+                };
+                if shared {
+                    Self::collide(reply)
+                } else {
+                    reply
                 }
             }
         }

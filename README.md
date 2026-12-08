@@ -85,20 +85,30 @@ adapter. Add `--sim` to try any command without hardware.
 
 ## Setting servo IDs (replaces Feetech FD)
 
-New servos all ship as ID 1. Connect one servo at a time and give it its ID:
+New servos all ship as ID 1. With several plugged in, every command moves all
+of them the same way and their replies collide, so scans find nothing useful.
+Give each servo its own ID, one servo plugged in at a time:
 
 ```
-ahand -p COM5 scan --all-bauds        # find it, whatever its baud rate
-ahand -p COM5 set-id 1 2              # ID 1 -> ID 2
+ahand -p COM5 assign-ids              # guided: each servo in turn, then centered for its horn
+ahand -p COM5 assign-ids --blind      # same, for a board that sends but cannot receive
+ahand -p COM5 check-ids               # all plugged in: one servo per ID?
+ahand -p COM5 wiggle 3                # see which servo has ID 3 (needs no replies)
 ```
+
+Single steps: `set-id 1 2` (ID 1 -> 2, reads replies), `set-id-broadcast 2`
+(the only servo on the bus becomes ID 2, no replies), `scan --all-bauds`
+(find a servo whatever its baud rate). See [docs/SERVO-SETUP.md](docs/SERVO-SETUP.md).
 
 Pollen's layout for one hand: index 1/2, middle 3/4, ring 5/6, thumb 7/8.
 For a second hand on the same bus use 11 to 18.
 
 ## Calibration
 
-Each finger has two servos. Its middle position needs a small per-servo offset,
-the `MiddlePos` list in Pollen's scripts.
+Each finger has two servos. First the horns go on while each servo holds its
+mechanical middle (`ahand center`, raw 511 on the SCS0009), so the fingers are
+roughly straight. Then each servo's middle gets a small offset, the
+`MiddlePos` list in Pollen's scripts.
 
 ```
 ahand config init right -o hand.toml      # or left / both
@@ -110,7 +120,9 @@ ahand -p COM5 -c hand.toml finger-test index
 On the STS3215 (Enhanced) build you can also store the middle in each servo,
 as Feetech FD's middle calibration does: `ahand torque off`, hold the finger
 straight, then `ahand set-middle <id>` for both of its servos. The SCS0009
-cannot store an offset, so the original hand keeps using `calibrate`.
+cannot store an offset, so the original hand keeps using `calibrate`. When
+position reads do not work, set a finger's middle by eye with
+`ahand trim index 3 -2` (degrees for motor 1 and 2; it moves there and saves).
 
 `ahand config import-pollen r_hand.toml` converts a config from Pollen's
 AHControl tool. `ahand` reads `./hand.toml` when no `-c` is given.
@@ -119,7 +131,8 @@ AHControl tool. `ahand` reads `./hand.toml` when no `-c` is given.
 
 | `ahand` | Pollen |
 | --- | --- |
-| `set-id`, `set-baud`, `set-middle`, `scan`, `info` | Feetech FD (Windows only) |
+| `assign-ids`, `set-id`, `set-baud`, `set-middle`, `scan`, `info` | Feetech FD (Windows only) |
+| `center` | `AmazingHand_Hand_FingerMiddlePos.py` before the horns go on |
 | `demo` | `AmazingHand_Demo.py`, `Amazing_Hand_Demo.ino` |
 | `pose <gesture>` | `OpenHand()`, `Victory()`, `Spread()` and friends |
 | `move index -35 35` | `Move_Index(-35, 35, MaxSpeed)` |

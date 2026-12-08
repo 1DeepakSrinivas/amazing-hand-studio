@@ -141,6 +141,34 @@ impl Probe {
     }
 }
 
+/// What [`Bus::check_shared`] found for one ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sharing {
+    /// Every read came back clean: one servo has this ID.
+    Alone,
+    /// Some reads came back garbled or with extra bytes. Most likely several
+    /// servos share the ID and talk over each other (or the line is noisy).
+    Shared {
+        /// Reads that came back as one clean reply.
+        clean: usize,
+        /// Reads that came back garbled.
+        bad: usize,
+    },
+    /// Nothing answered.
+    NoAnswer,
+}
+
+/// What a broadcast PING found (see [`Bus::find_lone_servo`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lone {
+    /// No servo answered.
+    None,
+    /// Exactly one servo answered, with this ID.
+    One(u8),
+    /// The replies overlapped: more than one servo is on the bus.
+    Several,
+}
+
 /// Bytes as space-separated hex, `ff ff 01 02 01 fb`.
 pub fn hex(bytes: &[u8]) -> String {
     bytes
@@ -516,6 +544,132 @@ impl Bus {
         self.write(new, lock, &[1])
     }
 
+    /// Give the only servo on the bus ID `new`, without reading anything back.
+    ///
+    /// Unlock, ID and lock are sent to the broadcast ID, which servos obey
+    /// without answering. That is the ID-change example in Feetech's protocol
+    /// manual, and it works when the board can send but not receive (servos
+    /// move, scans find nothing). Every servo on the bus takes the new ID, so
+    /// only one may be plugged in. Check the result by watching it move
+    /// ([`Bus::goto_no_reply`]) or, if replies work, with [`Bus::check_shared`].
+    pub fn assign_id_broadcast(&mut self, new: u8) -> Result<()> {
+        check_id(new)?;
+        let lock = self.model.lock_addr();
+        // EEPROM writes take a few milliseconds; space the frames out.
+        let gap = Duration::from_millis(20);
+        self.write(BROADCAST_ID, lock, &[0])?;
+        std::thread::sleep(gap);
+        self.write(BROADCAST_ID, reg::ID, &[new])?;
+        std::thread::sleep(gap);
+        self.write(BROADCAST_ID, lock, &[1])?;
+        std::thread::sleep(gap);
+        Ok(())
+    }
+
+    /// Send a broadcast PING and report whether zero, one or several servos answered.
+    ///
+    /// With one servo plugged in this finds its ID whatever it is. Feetech
+    /// warns that a broadcast PING is not for a bus with several servos: their
+    /// replies overlap, which is exactly what [`Lone::Several`] reports.
+    pub fn find_lone_servo(&mut self, window: Duration) -> Result<Lone> {
+        let n = packet::encode(BROADCAST_ID, Instruction::Ping, &[], &mut self.buf).map_err(
+            |source| Error::Protocol {
+                id: BROADCAST_ID,
+                source,
+            },
+        )?;
+        let tx = self.buf[..n].to_vec();
+        match self.transport.sniff(&tx, window) {
+            Ok(rx) => {
+                let p = Probe::classify(BROADCAST_ID, &tx, &rx);
+                let body = rx.len() - if p.echo { tx.len() } else { 0 };
+                Ok(match p.frames.as_slice() {
+                    [] if body == 0 => Lone::None,
+                    [(id, _, params)] if body == packet::MIN_FRAME_LEN + params.len() => {
+                        Lone::One(*id)
+                    }
+                    _ => Lone::Several,
+                })
+            }
+            // No raw capture on this transport: read one reply's worth.
+            Err(Error::Invalid(_)) => match self.transport.transfer(&tx, packet::MIN_FRAME_LEN) {
+                Ok(rx) => Ok(match packet::decode_status(&rx) {
+                    Ok((st, used)) if used == rx.len() => Lone::One(st.id),
+                    _ => Lone::Several,
+                }),
+                Err(Error::Timeout { .. }) => Ok(Lone::None),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Read `id` a few times and tell whether one servo or several answer.
+    ///
+    /// Servos that share an ID all answer at once. Their replies overlap and
+    /// come back garbled most of the time, while one servo gives the same
+    /// clean reply every time. The read covers position, speed, load, voltage
+    /// and temperature, so servos standing at different angles disagree on
+    /// the bytes and collide visibly. One clean read can still slip through,
+    /// so any garbled read counts.
+    pub fn check_shared(&mut self, id: u8, tries: usize, window: Duration) -> Result<Sharing> {
+        check_id(id)?;
+        let n = packet::encode_read(id, STATE_START, STATE_LEN, &mut self.buf)
+            .map_err(|source| Error::Protocol { id, source })?;
+        let tx = self.buf[..n].to_vec();
+        let (mut clean, mut bad) = (0, 0);
+        for _ in 0..tries.max(1) {
+            match self.transport.sniff(&tx, window) {
+                Ok(rx) => match Probe::classify(id, &tx, &rx).outcome {
+                    Outcome::Answered { extra: false, .. } => clean += 1,
+                    Outcome::Answered { extra: true, .. } | Outcome::Garbled => bad += 1,
+                    Outcome::Silent | Outcome::EchoOnly => {}
+                },
+                Err(Error::Invalid(_)) => match self.read(id, STATE_START, STATE_LEN) {
+                    Ok(_) | Err(Error::ServoFault { .. }) => clean += 1,
+                    Err(Error::Protocol { .. }) => bad += 1,
+                    Err(Error::Timeout { .. }) => {}
+                    Err(e) => return Err(e),
+                },
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(if clean + bad == 0 {
+            Sharing::NoAnswer
+        } else if bad > 0 {
+            Sharing::Shared { clean, bad }
+        } else {
+            Sharing::Alone
+        })
+    }
+
+    /// Move one servo without waiting for a reply (a one-servo SYNC WRITE).
+    ///
+    /// Works when the board can send but not receive, and moves every servo
+    /// that shares `id`, which is how to see who answers to an ID.
+    pub fn goto_no_reply(&mut self, id: u8, deg: f32, speed: f32) -> Result<()> {
+        check_id(id)?;
+        let block = self.model.goal_block(deg, speed);
+        self.sync_write(reg::GOAL_POSITION, 6, &[id], &block)
+    }
+
+    /// Torque on and send `ids` to their mechanical middle (SCS0009 raw 511,
+    /// STS3215 raw 2048), without waiting for replies.
+    ///
+    /// This is the step Pollen's `AmazingHand_Hand_FingerMiddlePos.py` does
+    /// before the horns are fitted: with the servo held at its middle, the
+    /// horn goes on so the finger is straight. What is left after that is
+    /// trimmed in software (`ahand calibrate`, Studio's Calibrate page).
+    pub fn center(&mut self, ids: &[u8], speed: f32) -> Result<()> {
+        for id in ids {
+            check_id(*id)?;
+        }
+        self.sync_torque(ids, true)?;
+        let block = self.model.goal_block(0.0, speed);
+        let data: Vec<u8> = ids.iter().flat_map(|_| block).collect();
+        self.sync_write(reg::GOAL_POSITION, 6, ids, &data)
+    }
+
     /// Change a servo's baud rate and store it in EEPROM.
     ///
     /// The servo answers at the new rate afterwards, so the EEPROM is
@@ -589,6 +743,90 @@ mod tests {
     fn sim(model: Model, ids: &[u8]) -> (Bus, SimBus) {
         let s = SimBus::new(model, ids.iter().copied());
         (Bus::new(Box::new(s.clone())).with_model(model), s)
+    }
+
+    #[test]
+    fn broadcast_id_change_needs_no_reply() {
+        let (mut bus, s) = sim(Model::Scs0009, &[1]);
+        bus.assign_id_broadcast(6).unwrap();
+        assert_eq!(s.ids(), vec![6]);
+        // Unlock, ID, lock: all to 254, so nothing waits for an answer.
+        let sent = s.sent();
+        assert_eq!(sent.len(), 3);
+        assert!(sent.iter().all(|f| f[2] == BROADCAST_ID));
+        let state = s.state();
+        let servos = state.lock().unwrap();
+        assert_eq!(servos[&6].mem[Model::Scs0009.lock_addr() as usize], 1);
+    }
+
+    #[test]
+    fn broadcast_id_change_takes_twins_along() {
+        // Eight factory servos plugged in at once all become the new ID.
+        let (mut bus, s) = sim(Model::Scs0009, &[1]);
+        s.add_twins(1, 7);
+        bus.assign_id_broadcast(3).unwrap();
+        assert_eq!(s.ids(), vec![3]);
+        let w = Duration::from_millis(10);
+        assert!(matches!(
+            bus.check_shared(3, 3, w).unwrap(),
+            Sharing::Shared { .. }
+        ));
+    }
+
+    #[test]
+    fn lone_servo_found_by_broadcast_ping() {
+        let w = Duration::from_millis(10);
+        let (mut bus, s) = sim(Model::Scs0009, &[]);
+        assert_eq!(bus.find_lone_servo(w).unwrap(), Lone::None);
+        s.replace_servos(Model::Scs0009, [17]);
+        assert_eq!(bus.find_lone_servo(w).unwrap(), Lone::One(17));
+        s.replace_servos(Model::Scs0009, [1, 2]);
+        assert_eq!(bus.find_lone_servo(w).unwrap(), Lone::Several);
+        s.replace_servos(Model::Scs0009, [1]);
+        s.add_twins(1, 1);
+        assert_eq!(bus.find_lone_servo(w).unwrap(), Lone::Several);
+    }
+
+    #[test]
+    fn shared_id_is_detected() {
+        let w = Duration::from_millis(10);
+        let (mut bus, s) = sim(Model::Scs0009, &[1, 2]);
+        assert_eq!(bus.check_shared(1, 3, w).unwrap(), Sharing::Alone);
+        assert_eq!(bus.check_shared(5, 3, w).unwrap(), Sharing::NoAnswer);
+        s.add_twins(1, 7);
+        assert_eq!(
+            bus.check_shared(1, 3, w).unwrap(),
+            Sharing::Shared { clean: 0, bad: 3 }
+        );
+        // A plain PING of a shared ID does not pass as a clean answer either.
+        assert!(!matches!(
+            bus.probe(1, w).unwrap().outcome,
+            Outcome::Answered { extra: false, .. }
+        ));
+        assert_eq!(bus.check_shared(2, 3, w).unwrap(), Sharing::Alone);
+    }
+
+    #[test]
+    fn center_and_goto_no_reply_send_sync_writes() {
+        let (mut bus, s) = sim(Model::Scs0009, &[1, 2]);
+        s.place_deg(1, 40.0);
+        s.place_deg(2, -25.0);
+        bus.center(&[1, 2], 3.0).unwrap();
+        for id in [1, 2] {
+            assert!(bus.read_position_deg(id).unwrap().abs() < 0.5);
+        }
+        let state = s.state();
+        assert_eq!(
+            state.lock().unwrap()[&1].read_u16(reg::PRESENT_POSITION),
+            511,
+            "SCS0009 middle is raw 511"
+        );
+        drop(state);
+        s.clear_log();
+        bus.goto_no_reply(2, 15.0, 3.0).unwrap();
+        assert_eq!(s.sent().len(), 1);
+        assert_eq!(s.sent()[0][2], BROADCAST_ID);
+        assert!((bus.read_position_deg(2).unwrap() - 15.0).abs() < 0.5);
     }
 
     #[test]

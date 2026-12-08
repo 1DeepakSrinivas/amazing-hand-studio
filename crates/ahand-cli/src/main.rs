@@ -9,7 +9,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use amazing_hand::bus::{self, Bus, Outcome, Probe};
+use amazing_hand::bus::{self, Bus, Lone, Outcome, Probe, Sharing};
 use amazing_hand::config::{Config, FingerName, Side};
 use amazing_hand::gesture::Library;
 use amazing_hand::hand::Hands;
@@ -125,8 +125,53 @@ enum Cmd {
         /// Servo IDs (default: all in the config).
         ids: Vec<u8>,
     },
+    /// Give every servo of the hand its ID, one servo at a time, and center it
+    /// for its horn (guided; follows the IDs in the config).
+    ///
+    /// New servos all come as ID 1, so with several plugged in they all obey
+    /// the same commands and their replies collide. This walks through each
+    /// servo: plug in only that one, it gets its ID, then it moves to its
+    /// middle so the horn can go on with the finger straight.
+    AssignIds {
+        /// Set IDs without reading replies (broadcast writes), and confirm by
+        /// watching the servo move. For boards that can send but not receive.
+        #[arg(long)]
+        blind: bool,
+        /// Start at this step (1 = first servo in the config).
+        #[arg(long, default_value_t = 1)]
+        start: usize,
+        /// Do not move the servo to its middle after setting the ID.
+        #[arg(long)]
+        no_center: bool,
+    },
     /// Change a servo's ID (replaces Feetech FD's ID page). Connect one servo at a time.
     SetId { old: u8, new: u8 },
+    /// Give the only servo on the bus a new ID without reading replies.
+    ///
+    /// Sends unlock, ID and lock to the broadcast ID. Every servo plugged in
+    /// takes the new ID, so plug in exactly one. Check it with `ahand wiggle`.
+    SetIdBroadcast { new: u8 },
+    /// Tell whether one servo or several answer to each ID (reads each a few times).
+    CheckIds {
+        /// Servo IDs (default: all in the config).
+        ids: Vec<u8>,
+        /// Reads per ID.
+        #[arg(long, default_value_t = 5)]
+        tries: usize,
+    },
+    /// Move servos to their mechanical middle (raw 511 on SCS0009) for fitting
+    /// horns. Needs no replies.
+    Center {
+        /// Servo IDs (default: all in the config).
+        ids: Vec<u8>,
+    },
+    /// Twitch one servo and bring it back, to see which servo has an ID. Needs no replies.
+    Wiggle {
+        id: u8,
+        /// How far to move each way, in degrees.
+        #[arg(long, default_value_t = 15.0)]
+        deg: f32,
+    },
     /// Change a servo's baud rate (stored in EEPROM).
     SetBaud { id: u8, baud: u32 },
     /// Make a servo's present position its middle, stored in the servo (STS3215 only).
@@ -195,6 +240,20 @@ enum Cmd {
     },
     /// Put every finger at its calibrated middle (AmazingHand_Hand_FingerMiddlePos.py / set_zeros).
     Middle,
+    /// Set a finger's middle by hand and save it (for when position reads do
+    /// not work). Moves the finger there so you can see it.
+    Trim {
+        finger: FingerName,
+        /// Middle of motor 1, degrees from the servo's own middle.
+        #[arg(allow_negative_numbers = true)]
+        m1: f32,
+        /// Middle of motor 2.
+        #[arg(allow_negative_numbers = true)]
+        m2: f32,
+        /// Write the updated config here (default: the --config file, else hand.toml).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
     /// Record middle positions: torque off, place fingers, press Enter (Pollen get_zeros).
     Calibrate {
         /// Write the updated config here (default: the --config file, else hand.toml).
@@ -402,9 +461,78 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
+        Cmd::AssignIds {
+            blind,
+            start,
+            no_center,
+        } => assign_ids(&cli, &mut hands, *blind, *start, !*no_center)?,
         Cmd::SetId { old, new } => {
             hands.bus().change_id(*old, *new)?;
             println!("servo {old} is now ID {new}");
+            let window = Duration::from_millis(cli.timeout_ms);
+            if let Sharing::Shared { .. } = hands.bus().check_shared(*new, 3, window)? {
+                println!(
+                    "warning: replies on ID {new} come back garbled, so more than one servo \
+                     probably took it. Unplug all but one and set them again."
+                );
+            }
+        }
+        Cmd::SetIdBroadcast { new } => {
+            hands.bus().assign_id_broadcast(*new)?;
+            println!(
+                "sent: every servo on the bus is now ID {new}. Check with `ahand wiggle {new}` \
+                 that exactly one servo moves."
+            );
+        }
+        Cmd::CheckIds { ids, tries } => {
+            let window = Duration::from_millis(cli.timeout_ms.max(30));
+            let mut shared = Vec::new();
+            for id in ids_or_all(&hands, ids) {
+                let s = hands.bus().check_shared(id, *tries, window)?;
+                println!("servo {id:>3}: {}", describe_sharing(&s, *tries));
+                if matches!(s, Sharing::Shared { .. }) {
+                    shared.push(id);
+                }
+            }
+            if !shared.is_empty() {
+                println!(
+                    "IDs {shared:?} look shared. New servos all come as ID 1: give each its own \
+                     ID with `ahand assign-ids` (one servo plugged in at a time)."
+                );
+            }
+        }
+        Cmd::Center { ids } => {
+            let ids = ids_or_all(&hands, ids);
+            hands.bus().center(&ids, 3.0)?;
+            println!(
+                "sent {ids:?} to their middle ({} raw). Fit each horn so its finger is straight.",
+                hands.bus().model().center_step()
+            );
+        }
+        Cmd::Wiggle { id, deg } => {
+            wiggle(hands.bus(), *id, *deg)?;
+            println!("servo {id}: moved +{deg} and -{deg} degrees and back to its middle");
+        }
+        Cmd::Trim {
+            finger,
+            m1,
+            m2,
+            output,
+        } => {
+            for h in &mut hands.config_mut().hands {
+                h.fingers.get_mut(*finger).middle_deg = [*m1, *m2];
+            }
+            hands.torque(true)?;
+            hands.move_finger(*finger, 0.0, 0.0, 3.0)?;
+            let path = output
+                .clone()
+                .or_else(|| cli.config.clone())
+                .unwrap_or_else(|| PathBuf::from("hand.toml"));
+            hands.config().save(&path)?;
+            println!(
+                "{finger}: middle set to [{m1}, {m2}] and saved to {}",
+                path.display()
+            );
         }
         Cmd::SetBaud { id, baud } => {
             hands.bus().change_baud(*id, *baud)?;
@@ -531,9 +659,17 @@ fn scan(cli: &Cli, hands: &mut Hands, from: u8, to: u8, all_bauds: bool, raw: bo
     }
     let window = Duration::from_millis(cli.timeout_ms);
     if !all_bauds {
-        let summary = scan_once(hands.bus(), from, to, window, raw, true)?;
+        let mut summary = scan_once(hands.bus(), from, to, window, raw, true)?;
+        if summary.sniffed {
+            for (id, _) in summary.found.clone() {
+                if let Sharing::Shared { .. } = hands.bus().check_shared(id, 3, window)? {
+                    summary.shared.push(id);
+                }
+            }
+        }
         report_scan(&summary);
         hint(&summary, from, to);
+        factory_hint(&summary, &hands.ids());
         return Ok(());
     }
     if cli.sim {
@@ -566,6 +702,8 @@ fn scan(cli: &Cli, hands: &mut Hands, from: u8, to: u8, all_bauds: bool, raw: bo
 #[derive(Default)]
 struct ScanSummary {
     found: Vec<(u8, u8)>,
+    /// Found IDs whose reads come back garbled (several servos on one ID).
+    shared: Vec<u8>,
     garbled: Vec<u8>,
     echo_only: usize,
     silent: usize,
@@ -629,6 +767,9 @@ fn report_scan(s: &ScanSummary) {
         if !s.garbled.is_empty() {
             notes.push(format!("garbled at {:?}", s.garbled));
         }
+        if !s.shared.is_empty() {
+            notes.push(format!("shared by several servos: {:?}", s.shared));
+        }
         if s.echo_only > 0 {
             notes.push(format!("{} echo only", s.echo_only));
         }
@@ -650,7 +791,7 @@ fn hint(s: &ScanSummary, from: u8, to: u8) {
     if s.garbled.len() == 1 && s.found.is_empty() {
         println!(
             "hint: only ID {} gave garbage. Several servos probably share that ID and answer at once. \
-             Connect one servo, give it its own ID with `ahand set-id`, repeat.",
+             Give each servo its own ID with `ahand assign-ids` (one servo plugged in at a time).",
             s.garbled[0]
         );
     } else if s.garbled.len() > 1 {
@@ -660,6 +801,173 @@ fn hint(s: &ScanSummary, from: u8, to: u8) {
     } else if s.found.is_empty() && s.silent == tried {
         println!("hint: not one byte came back, not even an echo. Check the board mode (jumper and back pads) and the RX wiring: see docs/BUS-DEBUG.md.");
     }
+}
+
+/// Warn when the hand expects several IDs but the bus looks like factory-new servos.
+fn factory_hint(s: &ScanSummary, expected: &[u8]) {
+    let mut answering: Vec<u8> = s.found.iter().map(|f| f.0).collect();
+    answering.extend(&s.garbled);
+    answering.sort_unstable();
+    answering.dedup();
+    if expected.len() > 1 && answering == [1] {
+        println!(
+            "hint: the hand expects IDs {expected:?} but only ID 1 answers. New servos all come \
+             as ID 1, so they probably all still have it: every command moves them all the same \
+             way. Run `ahand assign-ids` (add --blind if servos move but scans find nothing)."
+        );
+    } else if !s.shared.is_empty() {
+        println!(
+            "hint: IDs {:?} answer with overlapping replies. Several servos share them; \
+             `ahand assign-ids` sets them one at a time.",
+            s.shared
+        );
+    }
+}
+
+fn describe_sharing(s: &Sharing, tries: usize) -> String {
+    match s {
+        Sharing::Alone => format!("one servo ({tries} clean reads)"),
+        Sharing::NoAnswer => "no answer".into(),
+        Sharing::Shared { clean, bad } => format!(
+            "{bad} of {} reads garbled: several servos probably share this ID (or the line is noisy)",
+            clean + bad
+        ),
+    }
+}
+
+/// Twitch `id` each way and back to its middle, without waiting for replies.
+fn wiggle(bus: &mut Bus, id: u8, deg: f32) -> Result<()> {
+    bus.sync_torque(&[id], true)?;
+    for d in [deg, -deg, 0.0] {
+        bus.goto_no_reply(id, d, 3.0)?;
+        std::thread::sleep(Duration::from_millis(450));
+    }
+    Ok(())
+}
+
+fn ask(prompt: &str) -> Result<String> {
+    print!("{prompt}");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    if std::io::stdin().lock().read_line(&mut line)? == 0 {
+        bail!("input closed");
+    }
+    Ok(line.trim().to_lowercase())
+}
+
+/// Guided ID assignment: one servo at a time, in config order.
+fn assign_ids(cli: &Cli, hands: &mut Hands, blind: bool, start: usize, center: bool) -> Result<()> {
+    let window = Duration::from_millis(cli.timeout_ms.max(30));
+    let mut slots = Vec::new();
+    for h in &hands.config().hands {
+        let side = if hands.config().hands.len() > 1 {
+            format!("{} hand, ", h.side)
+        } else {
+            String::new()
+        };
+        for f in FingerName::ALL {
+            for (m, id) in h.fingers.get(f).ids.iter().enumerate() {
+                slots.push((format!("{side}{f} finger, motor {}", m + 1), *id));
+            }
+        }
+    }
+    if start == 0 || start > slots.len() {
+        bail!("--start must be 1 to {}", slots.len());
+    }
+    println!(
+        "{} servos to set. For each one: unplug every other servo from the bus, plug in only \
+         that one (power on), then press Enter.{}",
+        slots.len(),
+        if blind {
+            " Blind mode: nothing is read back, so watch the servo move to confirm."
+        } else {
+            ""
+        }
+    );
+    let total = slots.len();
+    let mut k = start - 1;
+    while k < total {
+        let (label, target) = &slots[k];
+        let target = *target;
+        println!("\n[{}/{total}] {label} -> ID {target}", k + 1);
+        match ask("  Plug in only this servo, then press Enter (s = skip, q = quit): ")?.as_str() {
+            "q" => {
+                println!("stopped. Resume with --start {}", k + 1);
+                return Ok(());
+            }
+            "s" => {
+                k += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if blind {
+            hands.bus().assign_id_broadcast(target)?;
+            println!("  sent ID {target}. Watch the servo now.");
+            wiggle(hands.bus(), target, 15.0)?;
+            let a = ask("  Did it twitch both ways and settle? [Y/n] ")?;
+            if a.starts_with('n') {
+                println!(
+                    "  It did not take the ID or did not get the command. Check the cable and \
+                     power, then try this servo again."
+                );
+                continue;
+            }
+        } else {
+            match hands.bus().find_lone_servo(window)? {
+                Lone::None => {
+                    println!(
+                        "  no servo answered. Check its power and cable. If servos move but \
+                         never answer (receive path not working), quit and rerun with --blind."
+                    );
+                    continue;
+                }
+                Lone::Several => {
+                    println!(
+                        "  more than one servo answered at once. Unplug all but this one and try again."
+                    );
+                    continue;
+                }
+                Lone::One(id) if id == target => println!("  it already has ID {target}"),
+                Lone::One(id) => {
+                    hands.bus().change_id(id, target)?;
+                    println!("  ID {id} -> {target}, EEPROM locked again");
+                }
+            }
+            match hands.bus().check_shared(target, 3, window)? {
+                Sharing::Alone => {}
+                Sharing::NoAnswer => {
+                    println!("  it stopped answering on ID {target}; try this servo again.");
+                    continue;
+                }
+                s @ Sharing::Shared { .. } => {
+                    println!(
+                        "  {}. Unplug the others and try again.",
+                        describe_sharing(&s, 3)
+                    );
+                    continue;
+                }
+            }
+        }
+        if center {
+            hands.bus().center(&[target], 3.0)?;
+            println!(
+                "  It is at its middle now. Fit the horn so the finger is straight (as in the \
+                 assembly guide), then unplug the servo."
+            );
+        }
+        k += 1;
+    }
+    println!(
+        "\ndone. Plug every servo in and run `ahand check-ids`{}. Then `ahand calibrate` (or \
+         `ahand trim`) fine-tunes the middles.",
+        if blind {
+            " if replies work, or `ahand wiggle <id>` for each ID to see the right servo move"
+        } else {
+            ""
+        }
+    );
+    Ok(())
 }
 
 fn describe_probe(p: &Probe) -> String {

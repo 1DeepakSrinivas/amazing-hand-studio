@@ -108,7 +108,7 @@ Every command ends with a line that starts with `#OK` or `#ERR`.
 | `ah scan [from] [to]` | list answering IDs (default 1 to 30) |
 | `ah ping <id>` | check one servo |
 | `ah read <id>` | position, speed, load, voltage, temperature |
-| `ah setid <old> <new>` | change an ID (one servo on the bus) |
+| `ah setid <old> <new>` | change an ID (one servo on the bus). `ahand --via nrf set-id-broadcast <new>` does it without replies. |
 | `ah torque <on\|off> [id]` | all servos of the selected hands, or one |
 | `ah goto <id> <deg> [speed]` | move one servo, degrees from its mechanical middle |
 | `ah move <finger> <a1> <a2> [speed]` | move one finger, like Pollen's `Move_Index` |

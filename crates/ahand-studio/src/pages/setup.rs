@@ -2,8 +2,13 @@
 //!
 //! This replaces Feetech's Windows-only FD tool for the one job the Amazing
 //! Hand needs it for. Every new servo answers on ID 1, so they have to be
-//! plugged in and renamed one by one.
+//! plugged in and renamed one by one. Each servo found is read a few times to
+//! make sure only one answers on its ID, and once set it can be held at its
+//! middle so the horn goes on with the finger straight (Pollen's assembly
+//! order). When the board can send but not receive, the ID can be set with
+//! broadcast writes and checked by watching the servo move.
 
+use amazing_hand::bus::Sharing;
 use amazing_hand::config::{Config, FingerName, FingerPose, Side};
 use amazing_hand::Model;
 use eframe::egui::{self, RichText, Ui, Vec2};
@@ -11,7 +16,7 @@ use eframe::egui::{self, RichText, Ui, Vec2};
 use crate::app::{pretty, State};
 use crate::hand_view::{self, HandDraw, Health, PaintOpts, Palette};
 use crate::widgets::{self, StepState};
-use crate::worker::{Cmd, Event, Link};
+use crate::worker::{self, Action, Cmd, Event, Link};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
@@ -54,6 +59,12 @@ pub struct SetupPage {
     baud_hits: Vec<(u32, Vec<u8>)>,
     verify: Option<Vec<u8>>,
     pending_id: Option<(u8, u8)>,
+    /// Shared-ID check: which ID is being read, and the last result.
+    checking: Option<u8>,
+    sharing: Option<(u8, Sharing)>,
+    /// Blind ID change: waiting for the worker, then for the user to confirm.
+    blind_pending: Option<u8>,
+    blind_sent: Option<u8>,
 }
 
 impl Default for SetupPage {
@@ -68,6 +79,10 @@ impl Default for SetupPage {
             baud_hits: Vec::new(),
             verify: None,
             pending_id: None,
+            checking: None,
+            sharing: None,
+            blind_pending: None,
+            blind_sent: None,
         }
     }
 }
@@ -152,6 +167,19 @@ impl SetupPage {
                     };
                 }
             }
+            Event::Shared(id, s) if self.checking == Some(*id) => {
+                self.checking = None;
+                self.sharing = Some((*id, *s));
+            }
+            Event::IdSentBlind(n) if self.blind_pending == Some(*n) => {
+                self.blind_pending = None;
+                self.blind_sent = Some(*n);
+                st.send(Cmd::Run {
+                    name: format!("wiggle servo {n}"),
+                    actions: worker::wiggle_actions(*n),
+                    repeat: 1,
+                });
+            }
             Event::IdChanged(old, new) if self.pending_id == Some((*old, *new)) => {
                 self.pending_id = None;
                 if let Some(d) = self.done.get_mut(self.current) {
@@ -196,7 +224,7 @@ impl SetupPage {
         }
         self.done = vec![false; slots(&st.config).len()];
         self.current = 0;
-        self.search = Search::Idle;
+        self.reset_step();
         self.stage = Stage::Assign;
         self.plug_sim(st);
     }
@@ -208,7 +236,17 @@ impl SetupPage {
         }
     }
 
+    /// Forget what was found for the current servo.
+    fn reset_step(&mut self) {
+        self.search = Search::Idle;
+        self.checking = None;
+        self.sharing = None;
+        self.blind_pending = None;
+        self.blind_sent = None;
+    }
+
     fn search(&mut self, st: &mut State, wide: bool, bauds: bool) {
+        self.reset_step();
         self.baud_hits.clear();
         self.search = Search::Running { wide };
         st.send(Cmd::Scan {
@@ -354,7 +392,7 @@ impl SetupPage {
                             && i != self.current
                         {
                             self.current = i;
-                            self.search = Search::Idle;
+                            self.reset_step();
                             self.plug_sim(st);
                         }
                         ui.label(RichText::new(format!("ID {}", s.id)).monospace());
@@ -410,6 +448,7 @@ impl SetupPage {
                     }
                 });
             }
+            Search::Found(found) if !self.one_servo_answers(ui, st, &found) => {}
             Search::Found(found) => match verdict(&found, slot.id) {
                 Verdict::AlreadySet => {
                     if let Some(d) = self.done.get_mut(self.current) {
@@ -420,6 +459,8 @@ impl SetupPage {
                         widgets::OK,
                         format!("✔ This servo answers on ID {}. It is set.", slot.id),
                     );
+                    ui.add_space(6.0);
+                    horn_controls(ui, st, slot.id);
                     ui.add_space(6.0);
                     self.next_buttons(ui, st);
                 }
@@ -482,6 +523,8 @@ impl SetupPage {
                             self.advance(st);
                         }
                     });
+                    ui.add_space(8.0);
+                    self.blind_ui(ui, st, slot);
                 }
             },
             Search::FoundAtBaud(hits) => {
@@ -511,6 +554,107 @@ impl SetupPage {
         });
     }
 
+    /// Before trusting a search that found one ID, read it a few times: eight
+    /// factory servos on ID 1 can pass a PING but not repeated reads. Returns
+    /// true once the check passed (or could not tell).
+    fn one_servo_answers(&mut self, ui: &mut Ui, st: &mut State, found: &[u8]) -> bool {
+        let [id] = found else {
+            return true;
+        };
+        let id = *id;
+        match self.sharing {
+            Some((sid, Sharing::Shared { clean, bad })) if sid == id => {
+                widgets::callout(
+                    ui,
+                    widgets::WARN,
+                    format!(
+                        "Several servos seem to answer on ID {id}: {bad} of {} reads came back garbled. New servos all come as ID 1. Unplug every servo but this one and search again.",
+                        clean + bad
+                    ),
+                );
+                ui.add_space(6.0);
+                if ui.button("Search again").clicked() {
+                    self.search(st, false, false);
+                }
+                false
+            }
+            Some((sid, _)) if sid == id => true,
+            _ => {
+                if self.checking != Some(id) {
+                    self.checking = Some(id);
+                    st.send(Cmd::CheckShared(id));
+                }
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new());
+                    ui.label(format!(
+                        "Found ID {id}. Checking that only one servo answers…"
+                    ));
+                });
+                false
+            }
+        }
+    }
+
+    /// Set the ID with broadcast writes when the board cannot read replies.
+    fn blind_ui(&mut self, ui: &mut Ui, st: &mut State, slot: Slot) {
+        egui::CollapsingHeader::new("Servos move, but searches never find them?")
+            .default_open(self.blind_sent.is_some() || self.blind_pending.is_some())
+            .show(ui, |ui| {
+                ui.label(
+                    "Then the board can send but not receive. The ID can still be set: it goes to every servo on the bus at once, without waiting for a reply. So plug in only this one servo.",
+                );
+                ui.add_space(4.0);
+                match self.blind_sent {
+                    Some(n) if n == slot.id => {
+                        ui.label(format!(
+                            "Sent ID {n}. Watch the servo: it should twitch both ways and settle."
+                        ));
+                        ui.horizontal(|ui| {
+                            if widgets::primary(ui, "Yes, it moved").clicked() {
+                                if let Some(d) = self.done.get_mut(self.current) {
+                                    *d = true;
+                                }
+                            }
+                            if ui.button("Wiggle again").clicked() {
+                                st.send(Cmd::Run {
+                                    name: format!("wiggle servo {n}"),
+                                    actions: worker::wiggle_actions(n),
+                                    repeat: 1,
+                                });
+                            }
+                            if ui.button("It did not move").clicked() {
+                                self.blind_sent = None;
+                            }
+                        });
+                        if self.done.get(self.current).copied().unwrap_or(false) {
+                            ui.add_space(6.0);
+                            horn_controls(ui, st, n);
+                            ui.add_space(6.0);
+                            self.next_buttons(ui, st);
+                        }
+                    }
+                    _ => {
+                        let busy = self.blind_pending.is_some();
+                        ui.horizontal(|ui| {
+                            if widgets::primary_enabled(
+                                ui,
+                                !busy,
+                                &format!("Set ID {} without replies", slot.id),
+                            )
+                            .clicked()
+                            {
+                                self.blind_pending = Some(slot.id);
+                                st.send(Cmd::AssignIdBlind(slot.id));
+                            }
+                            if busy {
+                                ui.add(egui::Spinner::new());
+                            }
+                        });
+                    }
+                }
+            });
+    }
+
     fn next_buttons(&mut self, ui: &mut Ui, st: &mut State) {
         let last = self.current + 1 >= self.done.len();
         ui.horizontal(|ui| {
@@ -532,7 +676,7 @@ impl SetupPage {
     fn advance(&mut self, st: &mut State) {
         if self.current + 1 < self.done.len() {
             self.current += 1;
-            self.search = Search::Idle;
+            self.reset_step();
             self.plug_sim(st);
         } else {
             self.stage = Stage::Verify;
@@ -602,6 +746,9 @@ impl SetupPage {
                         text +=
                             &format!("Unexpected IDs: {extra:?} (still ID 1? set it up again). ");
                     }
+                    if found.as_slice() == [1] && expected.len() > 1 {
+                        text += "Only ID 1 answers: the servos probably all still have the factory ID, so every command moves them all the same way. Set them up one at a time. ";
+                    }
                     widgets::callout(ui, widgets::WARN, text);
                 }
             }
@@ -611,6 +758,38 @@ impl SetupPage {
             self.stage = Stage::Assign;
         }
     }
+}
+
+/// Hold a freshly set servo at its middle for fitting the horn, or twitch it to find it.
+fn horn_controls(ui: &mut Ui, st: &mut State, id: u8) {
+    ui.label(
+        "Before the horn goes on: hold the servo at its middle, then fit the horn so the finger is straight (assembly guide). What is left over is fine-tuned on the Calibrate page.",
+    );
+    ui.horizontal(|ui| {
+        if ui
+            .button("⊙ Hold at middle")
+            .on_hover_text("Torque on, raw position 511 (SCS0009) or 2048 (STS3215)")
+            .clicked()
+        {
+            st.torque = Some(true);
+            st.send(Cmd::Run {
+                name: format!("center servo {id}"),
+                actions: vec![Action::Center(vec![id])],
+                repeat: 1,
+            });
+        }
+        if ui
+            .button("↔ Wiggle")
+            .on_hover_text("Twitch this servo both ways, to see which one has this ID")
+            .clicked()
+        {
+            st.send(Cmd::Run {
+                name: format!("wiggle servo {id}"),
+                actions: worker::wiggle_actions(id),
+                repeat: 1,
+            });
+        }
+    });
 }
 
 /// Small hand picture with one finger highlighted.
