@@ -62,6 +62,8 @@ pub struct SetupPage {
     /// Shared-ID check: which ID is being read, and the last result.
     checking: Option<u8>,
     sharing: Option<(u8, Sharing)>,
+    /// The shared-ID check for this ID failed or was cancelled; wait for the user.
+    check_failed: Option<u8>,
     /// Blind ID change: waiting for the worker, then for the user to confirm.
     blind_pending: Option<u8>,
     blind_sent: Option<u8>,
@@ -81,6 +83,7 @@ impl Default for SetupPage {
             pending_id: None,
             checking: None,
             sharing: None,
+            check_failed: None,
             blind_pending: None,
             blind_sent: None,
         }
@@ -142,7 +145,11 @@ fn slot_name(st: &State, s: &Slot) -> String {
 
 impl SetupPage {
     pub fn on_event(&mut self, st: &mut State, ev: &Event) {
-        if st.page != crate::app::Page::Setup && self.pending_id.is_none() {
+        // Requests still in flight must hear their answer even after the
+        // user switched pages, or their spinners never stop.
+        let waiting =
+            self.pending_id.is_some() || self.checking.is_some() || self.blind_pending.is_some();
+        if st.page != crate::app::Page::Setup && !waiting {
             return;
         }
         match ev {
@@ -170,6 +177,13 @@ impl SetupPage {
             Event::Shared(id, s) if self.checking == Some(*id) => {
                 self.checking = None;
                 self.sharing = Some((*id, *s));
+            }
+            Event::SharedFailed(id) if self.checking == Some(*id) => {
+                self.checking = None;
+                self.check_failed = Some(*id);
+            }
+            Event::IdSendFailed(n) if self.blind_pending == Some(*n) => {
+                self.blind_pending = None;
             }
             Event::IdSentBlind(n) if self.blind_pending == Some(*n) => {
                 self.blind_pending = None;
@@ -241,6 +255,7 @@ impl SetupPage {
         self.search = Search::Idle;
         self.checking = None;
         self.sharing = None;
+        self.check_failed = None;
         self.blind_pending = None;
         self.blind_sent = None;
     }
@@ -579,6 +594,25 @@ impl SetupPage {
                 false
             }
             Some((sid, _)) if sid == id => true,
+            _ if self.check_failed == Some(id) => {
+                widgets::callout(
+                    ui,
+                    widgets::WARN,
+                    format!(
+                        "Found ID {id}, but could not check that only one servo answers. See the log for the error."
+                    ),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Check again").clicked() {
+                        self.check_failed = None;
+                    }
+                    if ui.button("Search again").clicked() {
+                        self.search(st, false, false);
+                    }
+                });
+                false
+            }
             _ => {
                 if self.checking != Some(id) {
                     self.checking = Some(id);
@@ -589,6 +623,10 @@ impl SetupPage {
                     ui.label(format!(
                         "Found ID {id}. Checking that only one servo answers…"
                     ));
+                    if ui.small_button("Cancel").clicked() {
+                        self.checking = None;
+                        self.check_failed = Some(id);
+                    }
                 });
                 false
             }
@@ -648,6 +686,9 @@ impl SetupPage {
                             }
                             if busy {
                                 ui.add(egui::Spinner::new());
+                                if ui.small_button("Cancel").clicked() {
+                                    self.blind_pending = None;
+                                }
                             }
                         });
                     }

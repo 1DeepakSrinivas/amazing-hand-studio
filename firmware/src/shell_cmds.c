@@ -18,7 +18,9 @@
 #include "hand.h"
 #include "servo_bus.h"
 
-#define FW_VERSION "0.1.0"
+/* 0.2.0: `ah xfer` prints a whole frame (up to FT_MAX_FRAME bytes) on one
+ * line; the host asks for longer sniffs only from this version on. */
+#define FW_VERSION "0.2.0"
 
 #define OK(sh, ...) shell_print(sh, "#OK " __VA_ARGS__)
 #define FAIL(sh, ...) (shell_print(sh, "#ERR " __VA_ARGS__), -EINVAL)

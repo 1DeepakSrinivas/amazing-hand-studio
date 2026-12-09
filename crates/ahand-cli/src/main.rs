@@ -469,8 +469,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::SetId { old, new } => {
             hands.bus().change_id(*old, *new)?;
             println!("servo {old} is now ID {new}");
-            let window = Duration::from_millis(cli.timeout_ms);
-            if let Sharing::Shared { .. } = hands.bus().check_shared(*new, 3, window)? {
+            if let Sharing::Shared { .. } = hands.bus().check_shared(*new, 3, check_window(&cli))? {
                 println!(
                     "warning: replies on ID {new} come back garbled, so more than one servo \
                      probably took it. Unplug all but one and set them again."
@@ -485,11 +484,11 @@ fn run(cli: Cli) -> Result<()> {
             );
         }
         Cmd::CheckIds { ids, tries } => {
-            let window = Duration::from_millis(cli.timeout_ms.max(30));
+            let window = check_window(&cli);
             let mut shared = Vec::new();
             for id in ids_or_all(&hands, ids) {
                 let s = hands.bus().check_shared(id, *tries, window)?;
-                println!("servo {id:>3}: {}", describe_sharing(&s, *tries));
+                println!("servo {id:>3}: {}", describe_sharing(&s));
                 if matches!(s, Sharing::Shared { .. }) {
                     shared.push(id);
                 }
@@ -519,9 +518,8 @@ fn run(cli: Cli) -> Result<()> {
             m2,
             output,
         } => {
-            for h in &mut hands.config_mut().hands {
-                h.fingers.get_mut(*finger).middle_deg = [*m1, *m2];
-            }
+            // Only the hands --side selects; the others keep their calibration.
+            hands.set_finger_middle(*finger, [*m1, *m2]);
             hands.torque(true)?;
             hands.move_finger(*finger, 0.0, 0.0, 3.0)?;
             let path = output
@@ -662,7 +660,9 @@ fn scan(cli: &Cli, hands: &mut Hands, from: u8, to: u8, all_bauds: bool, raw: bo
         let mut summary = scan_once(hands.bus(), from, to, window, raw, true)?;
         if summary.sniffed {
             for (id, _) in summary.found.clone() {
-                if let Sharing::Shared { .. } = hands.bus().check_shared(id, 3, window)? {
+                if let Sharing::Shared { .. } =
+                    hands.bus().check_shared(id, 3, check_window(cli))?
+                {
                     summary.shared.push(id);
                 }
             }
@@ -675,20 +675,17 @@ fn scan(cli: &Cli, hands: &mut Hands, from: u8, to: u8, all_bauds: bool, raw: bo
     if cli.sim {
         bail!("--all-bauds needs hardware");
     }
-    let start = cli.baud.unwrap_or(hands.config().baudrate);
+    // Go back to the rate the link really was at (the nRF firmware keeps
+    // its own, whatever --baud and the config say), even if the sweep fails.
+    let start = match hands.bus().transport_mut().baud()? {
+        Some(b) => b,
+        None => cli.baud.unwrap_or(hands.config().baudrate),
+    };
     println!("trying every Feetech baud rate, IDs {from} to {to}");
-    let mut any = false;
-    for (baud, _) in feetech::model::BAUD_TABLE {
-        if let Err(e) = hands.bus().transport_mut().set_baud(baud) {
-            println!("{baud:>8} baud: skipped ({e})");
-            continue;
-        }
-        let summary = scan_once(hands.bus(), from, to, window, raw, false)?;
-        print!("{baud:>8} baud: ");
-        report_scan(&summary);
-        any |= !summary.found.is_empty();
-    }
-    hands.bus().transport_mut().set_baud(start)?;
+    let swept = sweep_bauds(hands.bus(), from, to, window, raw);
+    let restored = hands.bus().transport_mut().set_baud(start);
+    let any = swept?;
+    restored?;
     println!("back at {start} baud");
     if !any {
         println!(
@@ -697,6 +694,29 @@ fn scan(cli: &Cli, hands: &mut Hands, from: u8, to: u8, all_bauds: bool, raw: bo
         );
     }
     Ok(())
+}
+
+/// Scan `from..=to` at every Feetech baud rate; true if any servo answered.
+/// Leaves the bus at whichever rate it tried last.
+fn sweep_bauds(bus: &mut Bus, from: u8, to: u8, window: Duration, raw: bool) -> Result<bool> {
+    let mut any = false;
+    for (baud, _) in feetech::model::BAUD_TABLE {
+        if let Err(e) = bus.transport_mut().set_baud(baud) {
+            println!("{baud:>8} baud: skipped ({e})");
+            continue;
+        }
+        let summary = scan_once(bus, from, to, window, raw, false)?;
+        print!("{baud:>8} baud: ");
+        report_scan(&summary);
+        any |= !summary.found.is_empty();
+    }
+    Ok(any)
+}
+
+/// Sniff window for [`Bus::check_shared`]: a reply cut short by a tight
+/// `--timeout-ms` reads as garbled, so give it at least 30 ms.
+fn check_window(cli: &Cli) -> Duration {
+    Duration::from_millis(cli.timeout_ms.max(30))
 }
 
 #[derive(Default)]
@@ -724,11 +744,13 @@ fn scan_once(
         let p = match bus.probe(id, window) {
             Ok(p) => p,
             Err(Error::Invalid(_)) => {
-                // No raw capture on this transport: plain ping.
-                if bus.ping(id).unwrap_or(false) {
-                    s.found.push((id, 0));
-                } else {
-                    s.silent += 1;
+                // No raw capture on this transport: plain ping. A garbled
+                // reply is counted; serial and I/O failures end the scan.
+                match bus.ping(id) {
+                    Ok(true) => s.found.push((id, 0)),
+                    Ok(false) => s.silent += 1,
+                    Err(Error::Protocol { .. }) => s.garbled.push(id),
+                    Err(e) => return Err(e.into()),
                 }
                 continue;
             }
@@ -824,9 +846,9 @@ fn factory_hint(s: &ScanSummary, expected: &[u8]) {
     }
 }
 
-fn describe_sharing(s: &Sharing, tries: usize) -> String {
+fn describe_sharing(s: &Sharing) -> String {
     match s {
-        Sharing::Alone => format!("one servo ({tries} clean reads)"),
+        Sharing::Alone { clean } => format!("one servo ({clean} clean reads, none garbled)"),
         Sharing::NoAnswer => "no answer".into(),
         Sharing::Shared { clean, bad } => format!(
             "{bad} of {} reads garbled: several servos probably share this ID (or the line is noisy)",
@@ -857,9 +879,10 @@ fn ask(prompt: &str) -> Result<String> {
 
 /// Guided ID assignment: one servo at a time, in config order.
 fn assign_ids(cli: &Cli, hands: &mut Hands, blind: bool, start: usize, center: bool) -> Result<()> {
-    let window = Duration::from_millis(cli.timeout_ms.max(30));
+    let window = check_window(cli);
     let mut slots = Vec::new();
-    for h in &hands.config().hands {
+    // Only the hands --side selects.
+    for h in hands.selected_configs() {
         let side = if hands.config().hands.len() > 1 {
             format!("{} hand, ", h.side)
         } else {
@@ -935,7 +958,7 @@ fn assign_ids(cli: &Cli, hands: &mut Hands, blind: bool, start: usize, center: b
                 }
             }
             match hands.bus().check_shared(target, 3, window)? {
-                Sharing::Alone => {}
+                Sharing::Alone { .. } => {}
                 Sharing::NoAnswer => {
                     println!("  it stopped answering on ID {target}; try this servo again.");
                     continue;
@@ -943,7 +966,7 @@ fn assign_ids(cli: &Cli, hands: &mut Hands, blind: bool, start: usize, center: b
                 s @ Sharing::Shared { .. } => {
                     println!(
                         "  {}. Unplug the others and try again.",
-                        describe_sharing(&s, 3)
+                        describe_sharing(&s)
                     );
                     continue;
                 }

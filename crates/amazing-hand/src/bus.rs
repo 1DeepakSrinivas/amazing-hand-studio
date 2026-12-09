@@ -91,7 +91,9 @@ impl Probe {
             })
         };
         let echo = echo_at.is_some();
-        let mut noise = matches!(echo_at, Some(p) if p > 0);
+        // Glitch bytes before the echo are expected line turnaround, not
+        // noise; only bytes after the echo count.
+        let mut noise = false;
         let mut rest = match echo_at {
             Some(p) => &rx[p + tx.len()..],
             None => rx,
@@ -144,8 +146,11 @@ impl Probe {
 /// What [`Bus::check_shared`] found for one ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sharing {
-    /// Every read came back clean: one servo has this ID.
-    Alone,
+    /// No read came back garbled: one servo has this ID.
+    Alone {
+        /// Reads that came back as one clean reply (the rest timed out).
+        clean: usize,
+    },
     /// Some reads came back garbled or with extra bytes. Most likely several
     /// servos share the ID and talk over each other (or the line is noisy).
     Shared {
@@ -243,12 +248,33 @@ impl Bus {
     /// A reply with alarm bits set (for example the input-voltage alarm) still
     /// means a servo is there, so it counts as an answer. An undecodable reply
     /// is an error; [`Bus::probe`] shows its bytes.
+    ///
+    /// An echoed PING reads exactly like a reply with the voltage alarm set
+    /// (the instruction byte 0x01 lands in the error slot). When the reply is
+    /// byte for byte the request, a READ settles it: its echo cannot pass for
+    /// a reply.
     pub fn ping(&mut self, id: u8) -> Result<bool> {
         let n = packet::encode(id, Instruction::Ping, &[], &mut self.buf)
             .map_err(|source| Error::Protocol { id, source })?;
-        match self.exchange(id, n, packet::MIN_FRAME_LEN, 0) {
+        let tx = self.buf[..n].to_vec();
+        let rx = match self.transport.transfer(&tx, packet::MIN_FRAME_LEN) {
+            Ok(rx) => rx,
+            Err(Error::Timeout { .. }) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let status =
+            packet::decode_reply(&rx, id, 0).map_err(|source| Error::Protocol { id, source })?;
+        if status.error == 0 || rx != tx || id == BROADCAST_ID {
+            return Ok(true);
+        }
+        match self.read(id, reg::ID, 1) {
             Ok(_) | Err(Error::ServoFault { .. }) => Ok(true),
             Err(Error::Timeout { .. }) => Ok(false),
+            Err(Error::Protocol { .. }) => Err(Error::Invalid(format!(
+                "the reply to a PING of ID {id} is the request itself: the adapter \
+                 echoes what it sends. Turn echo handling on (--echo on the CLI, \
+                 CONFIG_AHAND_BUS_ECHO in the firmware)"
+            ))),
             Err(e) => Err(e),
         }
     }
@@ -591,15 +617,13 @@ impl Bus {
                     _ => Lone::Several,
                 })
             }
-            // No raw capture on this transport: read one reply's worth.
-            Err(Error::Invalid(_)) => match self.transport.transfer(&tx, packet::MIN_FRAME_LEN) {
-                Ok(rx) => Ok(match packet::decode_status(&rx) {
-                    Ok((st, used)) if used == rx.len() => Lone::One(st.id),
-                    _ => Lone::Several,
-                }),
-                Err(Error::Timeout { .. }) => Ok(Lone::None),
-                Err(e) => Err(e),
-            },
+            // Without raw capture only one reply's worth of bytes can be read,
+            // and a second servo's reply behind it would go unseen. Saying
+            // "one servo" then could rename several at once, so refuse.
+            Err(Error::Invalid(_)) => Err(Error::Invalid(format!(
+                "{} cannot capture raw bytes, so it cannot tell one servo from several",
+                self.transport.describe()
+            ))),
             Err(e) => Err(e),
         }
     }
@@ -639,7 +663,7 @@ impl Bus {
         } else if bad > 0 {
             Sharing::Shared { clean, bad }
         } else {
-            Sharing::Alone
+            Sharing::Alone { clean }
         })
     }
 
@@ -788,10 +812,120 @@ mod tests {
     }
 
     #[test]
+    fn broadcast_id_change_of_several_servos_leaves_twins() {
+        // Two servos with different IDs both take the broadcast ID: the sim
+        // must keep both, sharing it, so the shared ID can be detected.
+        let (mut bus, s) = sim(Model::Scs0009, &[1, 2]);
+        bus.assign_id_broadcast(6).unwrap();
+        assert_eq!(s.ids(), vec![6]);
+        let w = Duration::from_millis(10);
+        assert!(matches!(
+            bus.check_shared(6, 3, w).unwrap(),
+            Sharing::Shared { .. }
+        ));
+    }
+
+    #[test]
+    fn id_change_onto_a_taken_id_leaves_twins() {
+        let (mut bus, s) = sim(Model::Scs0009, &[1, 2]);
+        // Bypass change_id's guard with a raw write, as a misbehaving tool would.
+        bus.write(BROADCAST_ID, Model::Scs0009.lock_addr(), &[0])
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let n = packet::encode_write(1, Instruction::Write, reg::ID, &[2], &mut buf).unwrap();
+        bus.transport_mut().transfer(&buf[..n], 0).unwrap();
+        assert_eq!(s.ids(), vec![2]);
+        let w = Duration::from_millis(10);
+        assert!(matches!(
+            bus.check_shared(2, 3, w).unwrap(),
+            Sharing::Shared { .. }
+        ));
+    }
+
+    #[test]
+    fn lone_servo_refuses_without_raw_capture() {
+        let mut bus = Bus::new(Box::new(NoSniff));
+        assert!(matches!(
+            bus.find_lone_servo(Duration::from_millis(10)),
+            Err(Error::Invalid(_))
+        ));
+    }
+
+    /// Echoes every request and nothing else, without raw capture.
+    struct EchoNoSniff;
+
+    impl Transport for EchoNoSniff {
+        fn transfer(&mut self, tx: &[u8], rx_len: usize) -> Result<Vec<u8>> {
+            if tx.len() < rx_len {
+                return Err(Error::Timeout { id: tx[2] });
+            }
+            Ok(tx[..rx_len].to_vec())
+        }
+        fn describe(&self) -> String {
+            "echo".into()
+        }
+    }
+
+    /// Answers a broadcast PING with one clean reply; cannot capture raw bytes.
+    struct NoSniff;
+
+    impl Transport for NoSniff {
+        fn transfer(&mut self, _tx: &[u8], _rx_len: usize) -> Result<Vec<u8>> {
+            Ok(vec![0xff, 0xff, 0x01, 0x02, 0x00, 0xfc])
+        }
+        fn describe(&self) -> String {
+            "no-sniff".into()
+        }
+    }
+
+    #[test]
+    fn echoed_ping_is_not_a_servo() {
+        // An unconfigured echo used to read as a servo with the voltage alarm.
+        let mut bus = Bus::new(Box::new(EchoNoSniff));
+        assert!(matches!(bus.ping(9), Err(Error::Invalid(_))));
+        assert!(bus.change_id(1, 9).is_err());
+    }
+
+    /// One servo with the voltage alarm raised (status byte 0x01).
+    struct AlarmedServo;
+
+    impl Transport for AlarmedServo {
+        fn transfer(&mut self, tx: &[u8], rx_len: usize) -> Result<Vec<u8>> {
+            let id = tx[2];
+            let params: &[u8] = if tx[4] == Instruction::Read as u8 {
+                &[id]
+            } else {
+                &[]
+            };
+            let mut out = vec![0xff, 0xff, id, params.len() as u8 + 2, 0x01];
+            out.extend_from_slice(params);
+            out.push(packet::checksum(&out[2..]));
+            if out.len() < rx_len {
+                return Err(Error::Timeout { id });
+            }
+            Ok(out[..rx_len].to_vec())
+        }
+        fn describe(&self) -> String {
+            "alarmed".into()
+        }
+    }
+
+    #[test]
+    fn ping_counts_a_servo_with_the_voltage_alarm() {
+        // Its PING reply is byte for byte the request, like an echo; the
+        // follow-up READ shows a real servo.
+        let mut bus = Bus::new(Box::new(AlarmedServo));
+        assert!(bus.ping(4).unwrap());
+    }
+
+    #[test]
     fn shared_id_is_detected() {
         let w = Duration::from_millis(10);
         let (mut bus, s) = sim(Model::Scs0009, &[1, 2]);
-        assert_eq!(bus.check_shared(1, 3, w).unwrap(), Sharing::Alone);
+        assert_eq!(
+            bus.check_shared(1, 3, w).unwrap(),
+            Sharing::Alone { clean: 3 }
+        );
         assert_eq!(bus.check_shared(5, 3, w).unwrap(), Sharing::NoAnswer);
         s.add_twins(1, 7);
         assert_eq!(
@@ -803,7 +937,10 @@ mod tests {
             bus.probe(1, w).unwrap().outcome,
             Outcome::Answered { extra: false, .. }
         ));
-        assert_eq!(bus.check_shared(2, 3, w).unwrap(), Sharing::Alone);
+        assert_eq!(
+            bus.check_shared(2, 3, w).unwrap(),
+            Sharing::Alone { clean: 3 }
+        );
     }
 
     #[test]
@@ -1026,6 +1163,7 @@ mod tests {
                 extra: false
             }
         );
+        assert_eq!(p.outcome, Outcome::EchoOnly);
     }
 
     #[test]
@@ -1058,13 +1196,22 @@ mod tests {
         );
     }
 
-    /// Replays fixed raw bytes per ID, like real hardware would.
-    struct Canned(std::collections::HashMap<u8, Vec<u8>>);
+    /// Replays fixed raw bytes per ID, like real hardware would. A READ of
+    /// ID `id` gets the bytes in the second map, if any.
+    struct Canned(
+        std::collections::HashMap<u8, Vec<u8>>,
+        std::collections::HashMap<u8, Vec<u8>>,
+    );
 
     impl Transport for Canned {
         fn transfer(&mut self, tx: &[u8], rx_len: usize) -> Result<Vec<u8>> {
             let id = tx[2];
-            match self.0.get(&id) {
+            let map = if tx[4] == Instruction::Read as u8 {
+                &self.1
+            } else {
+                &self.0
+            };
+            match map.get(&id) {
                 Some(b) if b.len() >= rx_len => Ok(b[..rx_len].to_vec()),
                 _ if rx_len == 0 => Ok(Vec::new()),
                 _ => Err(Error::Timeout { id }),
@@ -1087,7 +1234,10 @@ mod tests {
         replies.insert(3, vec![0xFF, 0xFF, 0x03, 0x02, 0x01, 0xF9]);
         // ID 5: clean.
         replies.insert(5, vec![0xFF, 0xFF, 0x05, 0x02, 0x00, 0xF8]);
-        let mut bus = Bus::new(Box::new(Canned(replies)));
+        // ID 3 also answers the READ ping uses to rule out an echo.
+        let mut reads = std::collections::HashMap::new();
+        reads.insert(3, vec![0xFF, 0xFF, 0x03, 0x03, 0x01, 0x03, 0xF5]);
+        let mut bus = Bus::new(Box::new(Canned(replies, reads)));
         // Before: the garbage at ID 1 ended the scan with an error, and the
         // alarm at ID 3 did too.
         assert_eq!(bus.scan(0..=6).unwrap(), vec![3, 5]);

@@ -25,7 +25,17 @@ case "$BOARD" in
       exit 1
     fi
     echo "Copying $UF2 -> $UF2_VOLUME"
-    cp -X "$UF2" "$UF2_VOLUME/" || true
+    if cp -X "$UF2" "$UF2_VOLUME/"; then
+      exit 0
+    fi
+    # The bootloader often ejects the drive as soon as it has the image, which
+    # makes cp fail at the end. That is success; a drive still there is not.
+    sleep 2
+    if [ -d "$UF2_VOLUME" ]; then
+      echo "Copy to '$UF2_VOLUME' failed and the drive is still mounted: the firmware was not flashed." >&2
+      exit 1
+    fi
+    echo "The drive ejected itself: the bootloader took the image."
     exit 0
     ;;
 esac

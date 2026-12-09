@@ -345,12 +345,18 @@ impl SimBus {
                             moved.push((*old, new_id));
                         }
                     }
-                    for (old, new_id) in moved {
-                        let s = servos.remove(&old).expect("present");
-                        servos.insert(new_id, s);
-                        if let Some(n) = twins.remove(&old) {
-                            twins.insert(new_id, n);
-                        }
+                    // Take every moved servo off the bus first, so one that
+                    // lands on an ID another moved servo left is not mistaken
+                    // for a clash.
+                    let lifted: Vec<_> = moved
+                        .into_iter()
+                        .map(|(old, new_id)| {
+                            let s = servos.remove(&old).expect("present");
+                            (new_id, s, twins.remove(&old).unwrap_or(0))
+                        })
+                        .collect();
+                    for (new_id, s, extra) in lifted {
+                        land(&mut servos, &mut twins, new_id, s, extra);
                     }
                     Vec::new()
                 }
@@ -373,10 +379,8 @@ impl SimBus {
                         let reply = Self::reply(id, &[]);
                         if let Some(new_id) = new_id.filter(|n| *n != id) {
                             let s = servos.remove(&id).expect("present");
-                            servos.insert(new_id, s);
-                            if let Some(n) = twins.remove(&id) {
-                                twins.insert(new_id, n);
-                            }
+                            let extra = twins.remove(&id).unwrap_or(0);
+                            land(&mut servos, &mut twins, new_id, s, extra);
                         }
                         reply
                     }
@@ -388,6 +392,29 @@ impl SimBus {
                 }
             }
         }
+    }
+}
+
+/// Put servo `s` (with `extra` twins behind it) on ID `new_id`.
+///
+/// If a servo already has that ID, the newcomer and its twins become twins
+/// of it, as on a real bus where both would now answer to the same ID.
+fn land(
+    servos: &mut BTreeMap<u8, SimServo>,
+    twins: &mut BTreeMap<u8, usize>,
+    new_id: u8,
+    s: SimServo,
+    extra: usize,
+) {
+    let added = match servos.entry(new_id) {
+        std::collections::btree_map::Entry::Occupied(_) => 1 + extra,
+        std::collections::btree_map::Entry::Vacant(v) => {
+            v.insert(s);
+            extra
+        }
+    };
+    if added > 0 {
+        *twins.entry(new_id).or_insert(0) += added;
     }
 }
 

@@ -44,6 +44,11 @@ pub trait Transport: Send {
         )))
     }
 
+    /// The servo bus baud rate in use right now, if the transport knows it.
+    fn baud(&mut self) -> Result<Option<u32>> {
+        Ok(None)
+    }
+
     /// Change the servo bus baud rate without closing the link.
     fn set_baud(&mut self, baud: u32) -> Result<()> {
         Err(Error::Invalid(format!(
@@ -197,6 +202,10 @@ impl Transport for SerialTransport {
         Ok(out)
     }
 
+    fn baud(&mut self) -> Result<Option<u32>> {
+        Ok(Some(self.port.baud_rate()?))
+    }
+
     fn set_baud(&mut self, baud: u32) -> Result<()> {
         self.port.set_baud_rate(baud)?;
         Ok(())
@@ -216,13 +225,38 @@ pub struct NrfTransport {
     pending: Vec<u8>,
     /// Servo reply timeout last set in the firmware with `ah timeout`.
     bus_timeout_ms: Option<u64>,
+    /// The firmware's reply timeout before [`Transport::sniff`] changed it,
+    /// put back before the next [`Transport::transfer`] and on drop.
+    saved_bus_timeout_ms: Option<u64>,
+    /// Most bytes one `ah xfer` line can return with this firmware.
+    sniff_max: usize,
 }
 
-/// Most bytes [`NrfTransport::sniff`] asks `ah xfer` for.
+/// Most bytes [`NrfTransport::sniff`] asks `ah xfer` for on old firmware.
 ///
-/// Firmware built before `debug/servo-bus-cloud` prints at most 63 bytes on
-/// one `#OK` line, so ask for no more; an echo plus a ping reply is 12.
+/// Firmware before 0.2.0 prints at most 63 bytes on one `#OK` line, so ask
+/// for no more; an echo plus a ping reply is 12.
 pub const NRF_SNIFF_MAX: usize = 63;
+
+/// Firmware 0.2.0 and later print a whole frame on one `#OK` line.
+pub const NRF_SNIFF_MAX_FULL: usize = feetech::packet::MAX_FRAME_LEN;
+
+/// How many bytes one `ah xfer` line can carry, from the `ah version` reply
+/// (`amazing-hand-fw 0.2.0 board=...`).
+fn sniff_max_for(version_reply: &str) -> usize {
+    let version = version_reply
+        .split_whitespace()
+        .skip_while(|w| *w != "amazing-hand-fw")
+        .nth(1)
+        .unwrap_or("");
+    let mut parts = version.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    let (major, minor) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    if (major, minor) >= (0, 2) {
+        NRF_SNIFF_MAX_FULL
+    } else {
+        NRF_SNIFF_MAX
+    }
+}
 
 /// Console baud rate of the XIAO nRF54L15 (set in the board's devicetree).
 pub const NRF_CONSOLE_BAUD: u32 = 115_200;
@@ -239,10 +273,24 @@ impl NrfTransport {
             timeout: Duration::from_millis(500),
             pending: Vec::new(),
             bus_timeout_ms: None,
+            saved_bus_timeout_ms: None,
+            sniff_max: NRF_SNIFF_MAX,
         };
         // Wake the shell and make sure the firmware is there.
-        t.command("ah version")?;
+        let version = t.command("ah version")?;
+        t.sniff_max = sniff_max_for(&version);
         Ok(t)
+    }
+
+    /// Put back the reply timeout [`Transport::sniff`] changed, if it did.
+    fn restore_bus_timeout(&mut self) -> Result<()> {
+        if let Some(ms) = self.saved_bus_timeout_ms {
+            if self.bus_timeout_ms != Some(ms) {
+                self.command(&format!("ah timeout {ms}"))?;
+                self.bus_timeout_ms = Some(ms);
+            }
+        }
+        Ok(())
     }
 
     /// Run one firmware shell command and return the text after `#OK`.
@@ -328,8 +376,18 @@ pub fn from_hex(s: &str) -> Result<Vec<u8>> {
         .collect()
 }
 
+impl Drop for NrfTransport {
+    /// The reply timeout is firmware state that outlives this process.
+    fn drop(&mut self) {
+        let _ = self.restore_bus_timeout();
+    }
+}
+
 impl Transport for NrfTransport {
     fn transfer(&mut self, tx: &[u8], rx_len: usize) -> Result<Vec<u8>> {
+        // A sniff window left in place would make the firmware wait longer
+        // for a missing servo than this side waits for the firmware.
+        self.restore_bus_timeout()?;
         let id = tx.get(2).copied().unwrap_or(0);
         match self.command(&format!("ah xfer {rx_len} {}", to_hex(tx))) {
             Ok(hex) => {
@@ -351,21 +409,39 @@ impl Transport for NrfTransport {
 
     /// Uses `ah xfer` with the largest reply length, so the firmware returns
     /// whatever reached its servo UART before its reply timeout (`ah timeout`,
-    /// set here to `window`). The firmware cannot listen without sending.
+    /// set here to `window` and put back before the next transfer). The
+    /// firmware cannot listen without sending.
     fn sniff(&mut self, tx: &[u8], window: Duration) -> Result<Vec<u8>> {
         if tx.is_empty() {
             return Err(Error::Invalid(
                 "the nRF firmware can only capture bytes after sending a frame".into(),
             ));
         }
+        if self.saved_bus_timeout_ms.is_none() {
+            let current = self.command("ah timeout")?;
+            let ms = current.trim().parse::<u64>().map_err(|_| {
+                Error::Firmware(format!("unexpected `ah timeout` reply `{current}`"))
+            })?;
+            self.saved_bus_timeout_ms = Some(ms);
+            self.bus_timeout_ms = Some(ms);
+        }
         let ms = window.as_millis().clamp(1, 5000) as u64;
         if self.bus_timeout_ms != Some(ms) {
             self.command(&format!("ah timeout {ms}"))?;
             self.bus_timeout_ms = Some(ms);
         }
-        let line = format!("ah xfer {NRF_SNIFF_MAX} {}", to_hex(tx));
+        let line = format!("ah xfer {} {}", self.sniff_max, to_hex(tx));
         let hex = self.command_with_timeout(&line, window + Duration::from_millis(500))?;
         from_hex(&hex)
+    }
+
+    fn baud(&mut self) -> Result<Option<u32>> {
+        let reply = self.command("ah baud")?;
+        reply
+            .trim()
+            .parse::<u32>()
+            .map(Some)
+            .map_err(|_| Error::Firmware(format!("unexpected `ah baud` reply `{reply}`")))
     }
 
     fn set_baud(&mut self, baud: u32) -> Result<()> {
@@ -385,6 +461,23 @@ mod tests {
         assert_eq!(from_hex("00 FF 12 AB").unwrap(), data);
         assert!(from_hex("abc").is_err());
         assert!(from_hex("zz").is_err());
+    }
+
+    #[test]
+    fn sniff_length_follows_firmware_version() {
+        assert_eq!(
+            sniff_max_for("amazing-hand-fw 0.1.0 board=xiao model=scs0009 hands=1 baud=1000000"),
+            NRF_SNIFF_MAX
+        );
+        assert_eq!(
+            sniff_max_for("amazing-hand-fw 0.2.0 board=xiao model=scs0009 hands=1 baud=1000000"),
+            NRF_SNIFF_MAX_FULL
+        );
+        assert_eq!(
+            sniff_max_for("amazing-hand-fw 1.0.3 board=x"),
+            NRF_SNIFF_MAX_FULL
+        );
+        assert_eq!(sniff_max_for("garbage"), NRF_SNIFF_MAX);
     }
 
     #[test]

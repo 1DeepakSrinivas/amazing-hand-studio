@@ -25,6 +25,8 @@ pub struct DiagnosticsPage {
     info: BTreeMap<u8, ServoInfo>,
     tool_id: u8,
     new_id: u8,
+    /// "Send to all" was clicked for this ID; waiting for the user to confirm.
+    confirm_blind: Option<u8>,
     new_baud: u32,
     goto_deg: f32,
     paused: bool,
@@ -43,6 +45,7 @@ impl Default for DiagnosticsPage {
             info: BTreeMap::new(),
             tool_id: 1,
             new_id: 1,
+            confirm_blind: None,
             new_baud: 1_000_000,
             goto_deg: 0.0,
             paused: false,
@@ -86,6 +89,9 @@ impl DiagnosticsPage {
             }
             Event::Shared(id, s) => {
                 self.sharing.insert(*id, *s);
+            }
+            Event::SharedFailed(id) => {
+                self.sharing.remove(id);
             }
             _ => {}
         }
@@ -355,7 +361,7 @@ impl DiagnosticsPage {
                     st.send(Cmd::CheckShared(self.tool_id));
                 }
                 match self.sharing.get(&self.tool_id) {
-                    Some(Sharing::Alone) => {
+                    Some(Sharing::Alone { .. }) => {
                         ui.label(RichText::new("✔ one servo").color(widgets::OK));
                     }
                     Some(Sharing::NoAnswer) => {
@@ -392,13 +398,35 @@ impl DiagnosticsPage {
                     .on_hover_text("Broadcast: every servo on the bus takes this ID, no reply needed. Plug in only one servo.")
                     .clicked()
                 {
-                    st.send(Cmd::AssignIdBlind(self.new_id));
-                    self.tool_id = self.new_id;
+                    // Every servo on the bus obeys this; ask before sending.
+                    self.confirm_blind = Some(self.new_id);
                 }
                 if clash {
                     ui.label(RichText::new("⚠ another servo uses that ID").color(widgets::WARN));
                 }
             });
+            if let Some(n) = self.confirm_blind {
+                let known = st.readings.len();
+                let mut text = format!(
+                    "Every servo on the bus will become ID {n}. Unplug all but one servo first."
+                );
+                if known > 1 {
+                    text.push_str(&format!(
+                        " {known} servos are connected right now: all of them would share ID {n}."
+                    ));
+                }
+                widgets::callout(ui, widgets::WARN, text);
+                ui.horizontal(|ui| {
+                    if ui.button(format!("Send ID {n} to all")).clicked() {
+                        st.send(Cmd::AssignIdBlind(n));
+                        self.tool_id = n;
+                        self.confirm_blind = None;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_blind = None;
+                    }
+                });
+            }
             ui.horizontal(|ui| {
                 ui.label("Change baud to");
                 egui::ComboBox::from_id_salt("diag_baud")

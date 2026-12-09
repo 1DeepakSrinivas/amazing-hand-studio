@@ -205,8 +205,12 @@ pub enum Event {
     IdChanged(u8, u8),
     /// The broadcast ID change was sent (nothing read back).
     IdSentBlind(u8),
+    /// The broadcast ID change could not be sent (bus error or no connection).
+    IdSendFailed(u8),
     /// Result of [`Cmd::CheckShared`].
     Shared(u8, Sharing),
+    /// [`Cmd::CheckShared`] could not run (bus error or no connection).
+    SharedFailed(u8),
     /// Model number and firmware of a servo.
     Info(u8, Result<(u16, (u8, u8)), String>),
     /// New middle positions were captured; this is the updated config.
@@ -477,6 +481,12 @@ impl Worker {
             if !matches!(cmd, Cmd::Disconnect | Cmd::Stop) {
                 self.log(Level::Warn, "Not connected");
             }
+            // Pages wait on these answers; tell them it will not come.
+            match cmd {
+                Cmd::CheckShared(id) => (self.emit)(Event::SharedFailed(id)),
+                Cmd::AssignIdBlind(id) => (self.emit)(Event::IdSendFailed(id)),
+                _ => {}
+            }
             return;
         }
         match cmd {
@@ -566,8 +576,11 @@ impl Worker {
                         );
                         (self.emit)(Event::IdSentBlind(new));
                     }
-                    Some(Err(e)) => self.fail(&format!("set ID {new}"), e),
-                    None => {}
+                    Some(Err(e)) => {
+                        self.fail(&format!("set ID {new}"), e);
+                        (self.emit)(Event::IdSendFailed(new));
+                    }
+                    None => (self.emit)(Event::IdSendFailed(new)),
                 }
             }
             Cmd::CheckShared(id) => {
@@ -588,8 +601,11 @@ impl Worker {
                         }
                         (self.emit)(Event::Shared(id, s));
                     }
-                    Some(Err(e)) => self.fail(&format!("check ID {id}"), e),
-                    None => {}
+                    Some(Err(e)) => {
+                        self.fail(&format!("check ID {id}"), e);
+                        (self.emit)(Event::SharedFailed(id));
+                    }
+                    None => (self.emit)(Event::SharedFailed(id)),
                 }
             }
             Cmd::SetBaud { id, baud } => {
@@ -1087,7 +1103,7 @@ mod tests {
                 Event::Shared(id, s) => Some((*id, *s)),
                 _ => None,
             }),
-            (6, Sharing::Alone)
+            (6, Sharing::Alone { clean: 4 })
         );
         h.dev.send(Cmd::Run {
             name: "wiggle".into(),
@@ -1095,6 +1111,28 @@ mod tests {
             repeat: 1,
         });
         h.wait_for(|e| matches!(e, Event::Activity(None)).then_some(()));
+    }
+
+    #[test]
+    fn id_tools_report_failure_when_not_connected() {
+        // The setup page waits on these; without an answer its spinner never stops.
+        let h = Harness::new();
+        h.dev.send(Cmd::CheckShared(6));
+        assert_eq!(
+            h.wait_for(|e| match e {
+                Event::SharedFailed(id) => Some(*id),
+                _ => None,
+            }),
+            6
+        );
+        h.dev.send(Cmd::AssignIdBlind(6));
+        assert_eq!(
+            h.wait_for(|e| match e {
+                Event::IdSendFailed(n) => Some(*n),
+                _ => None,
+            }),
+            6
+        );
     }
 
     #[test]

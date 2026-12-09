@@ -93,7 +93,7 @@ the VS Code serial monitor), or use `ahand --via nrf -p <port> fw ...`.
 
 ```
 hand:~$ ah version
-#OK amazing-hand-fw 0.1.0 board=xiao_nrf54l15 model=SCS0009 hands=1 baud=1000000
+#OK amazing-hand-fw 0.2.0 board=xiao_nrf54l15 model=SCS0009 hands=1 baud=1000000
 hand:~$ ah scan 1 10
 #OK 8 servo(s): 1,2,3,4,5,6,7,8
 hand:~$ ah pose victory

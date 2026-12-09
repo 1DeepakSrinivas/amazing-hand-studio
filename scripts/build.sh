@@ -13,7 +13,8 @@ if [ -z "${WEST_TOPDIR:-}" ]; then
   if [ -d "/opt/nordic/ncs/v3.2.0/.west" ]; then
     WEST_TOPDIR="/opt/nordic/ncs/v3.2.0"
   else
-    WEST_TOPDIR="$(ls -d /opt/nordic/ncs/* 2>/dev/null | while read -r d; do [ -d "$d/.west" ] && echo "$d"; done | tail -n 1 || true)"
+    # Newest SDK by version number (plain name order puts v3.10 before v3.9).
+    WEST_TOPDIR="$(ls -d /opt/nordic/ncs/* 2>/dev/null | while read -r d; do [ -d "$d/.west" ] && echo "$d"; done | sort -V | tail -n 1 || true)"
   fi
 fi
 
