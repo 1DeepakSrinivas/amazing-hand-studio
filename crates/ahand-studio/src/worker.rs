@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use amazing_hand::bus::{Bus, ServoState};
+use amazing_hand::bus::{Bus, ServoState, Sharing};
 use amazing_hand::config::{Config, FingerName, Side};
 use amazing_hand::gesture::Gesture;
 use amazing_hand::hand::Hands;
@@ -70,6 +70,11 @@ pub enum Action {
     Move(Vec<(FingerName, f32, f32)>, f32),
     /// Move one servo to degrees from its mechanical middle.
     Goto(u8, f32, f32),
+    /// Same as [`Action::Goto`] but sent without waiting for a reply, so it
+    /// works when the board cannot receive and moves every servo sharing the ID.
+    Nudge(u8, f32, f32),
+    /// Torque on and send these servos to their mechanical middle (for fitting horns).
+    Center(Vec<u8>),
     /// Pause.
     Wait(Duration),
 }
@@ -116,6 +121,10 @@ pub enum Cmd {
         /// New ID.
         new: u8,
     },
+    /// Give the only servo on the bus this ID with broadcast writes (no replies needed).
+    AssignIdBlind(u8),
+    /// Read an ID a few times to tell one servo from several sharing it.
+    CheckShared(u8),
     /// Change a servo's baud rate.
     SetBaud {
         /// Servo ID.
@@ -194,6 +203,14 @@ pub enum Event {
     ScanDone,
     /// A servo changed ID.
     IdChanged(u8, u8),
+    /// The broadcast ID change was sent (nothing read back).
+    IdSentBlind(u8),
+    /// The broadcast ID change could not be sent (bus error or no connection).
+    IdSendFailed(u8),
+    /// Result of [`Cmd::CheckShared`].
+    Shared(u8, Sharing),
+    /// [`Cmd::CheckShared`] could not run (bus error or no connection).
+    SharedFailed(u8),
     /// Model number and firmware of a servo.
     Info(u8, Result<(u16, (u8, u8)), String>),
     /// New middle positions were captured; this is the updated config.
@@ -233,6 +250,19 @@ impl Device {
     pub fn send(&self, cmd: Cmd) {
         let _ = self.tx.send(cmd);
     }
+}
+
+/// How long [`Cmd::CheckShared`] listens for each reply.
+const SHARED_WINDOW: Duration = Duration::from_millis(40);
+
+/// Actions that twitch one servo each way and bring it back, with no replies needed.
+pub fn wiggle_actions(id: u8) -> Vec<Action> {
+    let mut a = Vec::new();
+    for deg in [15.0, -15.0, 0.0] {
+        a.push(Action::Nudge(id, deg, 3.0));
+        a.push(Action::Wait(Duration::from_millis(450)));
+    }
+    a
 }
 
 /// Every Feetech baud rate, fastest first.
@@ -451,6 +481,12 @@ impl Worker {
             if !matches!(cmd, Cmd::Disconnect | Cmd::Stop) {
                 self.log(Level::Warn, "Not connected");
             }
+            // Pages wait on these answers; tell them it will not come.
+            match cmd {
+                Cmd::CheckShared(id) => (self.emit)(Event::SharedFailed(id)),
+                Cmd::AssignIdBlind(id) => (self.emit)(Event::IdSendFailed(id)),
+                _ => {}
+            }
             return;
         }
         match cmd {
@@ -524,6 +560,52 @@ impl Worker {
                     }
                     Some(Err(e)) => self.fail(&format!("change ID {old} to {new}"), e),
                     None => {}
+                }
+            }
+            Cmd::AssignIdBlind(new) => {
+                self.stop_job(false);
+                let r = self
+                    .hands
+                    .as_mut()
+                    .map(|h| h.bus().assign_id_broadcast(new));
+                match r {
+                    Some(Ok(())) => {
+                        self.log(
+                            Level::Info,
+                            format!("Sent ID {new} to every servo on the bus (nothing read back)"),
+                        );
+                        (self.emit)(Event::IdSentBlind(new));
+                    }
+                    Some(Err(e)) => {
+                        self.fail(&format!("set ID {new}"), e);
+                        (self.emit)(Event::IdSendFailed(new));
+                    }
+                    None => (self.emit)(Event::IdSendFailed(new)),
+                }
+            }
+            Cmd::CheckShared(id) => {
+                let r = self
+                    .hands
+                    .as_mut()
+                    .map(|h| h.bus().check_shared(id, 4, SHARED_WINDOW));
+                match r {
+                    Some(Ok(s)) => {
+                        if let Sharing::Shared { bad, clean } = s {
+                            self.log(
+                                Level::Warn,
+                                format!(
+                                    "ID {id}: {bad} of {} reads garbled, several servos probably share it",
+                                    bad + clean
+                                ),
+                            );
+                        }
+                        (self.emit)(Event::Shared(id, s));
+                    }
+                    Some(Err(e)) => {
+                        self.fail(&format!("check ID {id}"), e);
+                        (self.emit)(Event::SharedFailed(id));
+                    }
+                    None => (self.emit)(Event::SharedFailed(id)),
                 }
             }
             Cmd::SetBaud { id, baud } => {
@@ -623,6 +705,12 @@ impl Worker {
             Action::Torque(on) => hands.torque(on).map(|_| None),
             Action::Wait(d) => Ok(Some(d)),
             Action::Goto(id, deg, speed) => hands.bus().goto(id, deg, speed).map(|_| None),
+            Action::Nudge(id, deg, speed) => hands
+                .bus()
+                .sync_torque(&[id], true)
+                .and_then(|_| hands.bus().goto_no_reply(id, deg, speed))
+                .map(|_| None),
+            Action::Center(ids) => hands.bus().center(&ids, 3.0).map(|_| None),
             Action::Move(fingers, speed) => {
                 let r = hands.move_fingers(&fingers, speed);
                 if r.is_ok() {
@@ -994,6 +1082,57 @@ mod tests {
             _ => None,
         });
         assert_eq!(found, vec![5]);
+    }
+
+    #[test]
+    fn blind_id_change_and_shared_check() {
+        let h = Harness::new();
+        connect_sim(&h, Config::default_right());
+        h.dev.send(Cmd::SimPlug(Model::Scs0009, vec![1]));
+        h.dev.send(Cmd::AssignIdBlind(6));
+        assert_eq!(
+            h.wait_for(|e| match e {
+                Event::IdSentBlind(n) => Some(*n),
+                _ => None,
+            }),
+            6
+        );
+        h.dev.send(Cmd::CheckShared(6));
+        assert_eq!(
+            h.wait_for(|e| match e {
+                Event::Shared(id, s) => Some((*id, *s)),
+                _ => None,
+            }),
+            (6, Sharing::Alone { clean: 4 })
+        );
+        h.dev.send(Cmd::Run {
+            name: "wiggle".into(),
+            actions: wiggle_actions(6),
+            repeat: 1,
+        });
+        h.wait_for(|e| matches!(e, Event::Activity(None)).then_some(()));
+    }
+
+    #[test]
+    fn id_tools_report_failure_when_not_connected() {
+        // The setup page waits on these; without an answer its spinner never stops.
+        let h = Harness::new();
+        h.dev.send(Cmd::CheckShared(6));
+        assert_eq!(
+            h.wait_for(|e| match e {
+                Event::SharedFailed(id) => Some(*id),
+                _ => None,
+            }),
+            6
+        );
+        h.dev.send(Cmd::AssignIdBlind(6));
+        assert_eq!(
+            h.wait_for(|e| match e {
+                Event::IdSendFailed(n) => Some(*n),
+                _ => None,
+            }),
+            6
+        );
     }
 
     #[test]

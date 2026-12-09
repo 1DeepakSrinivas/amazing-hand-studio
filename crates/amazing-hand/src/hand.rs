@@ -164,6 +164,18 @@ impl Hands {
         self.hands().map(|h| h.side).collect()
     }
 
+    /// Config of each hand being driven, in config order.
+    pub fn selected_configs(&self) -> Vec<&HandConfig> {
+        self.hands().collect()
+    }
+
+    /// Set `finger`'s middle on every selected hand (not the others).
+    pub fn set_finger_middle(&mut self, finger: FingerName, middle_deg: [f32; 2]) {
+        for idx in self.selected.clone() {
+            self.config.hands[idx].fingers.get_mut(finger).middle_deg = middle_deg;
+        }
+    }
+
     /// Play step `i` of `gesture` on every selected hand (one frame) and
     /// return the pause the step asks for, in milliseconds.
     ///
@@ -367,6 +379,26 @@ mod tests {
         let g = hands.library().get("open_progressive").unwrap().clone();
         assert_eq!(hands.play_step(&g, 0).unwrap(), 200);
         assert_eq!(hands.selected_sides(), vec![Side::Right]);
+    }
+
+    #[test]
+    fn set_finger_middle_leaves_other_hand_alone() {
+        let (mut hands, _) = sim_hands(Config::default_both());
+        for h in &mut hands.config_mut().hands {
+            h.fingers.index.middle_deg = [7.0, 7.0];
+        }
+        let before = hands.config().hands.clone();
+        hands.select_side(Side::Left).unwrap();
+        hands.set_finger_middle(FingerName::Index, [3.0, -2.0]);
+        for (h, old) in hands.config().hands.iter().zip(&before) {
+            let want = if h.side == Side::Left {
+                [3.0, -2.0]
+            } else {
+                old.fingers.index.middle_deg
+            };
+            assert_eq!(h.fingers.index.middle_deg, want);
+        }
+        assert_eq!(hands.selected_configs().len(), 1);
     }
 
     #[test]

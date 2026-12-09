@@ -56,7 +56,7 @@ Nothing extra. Ports appear as `/dev/cu.usbserial-*` or `/dev/cu.usbmodem*`.
 | --- | --- |
 | Connect | Pick the Seeed Bus Servo Driver Board in USB mode (or any Feetech USB adapter), the XIAO nRF54L15 running this repo's firmware, or the simulator. Shows the board's wiring and power notes. |
 | Control | Gesture tiles with a picture of each pose, per-finger curl and sideways sliders (or raw M1/M2 angles), the demo loop and Pollen's finger test. Click a finger in the 3D view to select its sliders. |
-| Servo setup | A wizard that gives factory-new servos (all ID 1) their IDs one at a time, then checks the whole hand. Replaces Feetech's Windows-only FD tool. |
+| Servo setup | A wizard that gives factory-new servos (all ID 1) their IDs one at a time, checks that only one servo answers on each ID, holds each at its middle for fitting the horn, then checks the whole hand. When searches find nothing but servos move, it can set the ID without replies and you confirm by watching the servo twitch. Replaces Feetech's Windows-only FD tool. |
 | Calibrate | Motors off, put the fingers straight, one click stores every middle. Then test, nudge a middle while the finger moves, tick Reverse for a servo mounted backwards, and save. |
 | Diagnostics | Live table of position, speed, load, voltage and temperature per servo, a bus scan (optionally at every baud rate), and tools to change a servo's ID or baud rate, lock its settings and move it on its own. |
 | Hand settings | The config file as a form: sides, servo model, IDs, middles, reverse flags. Opens and saves the same TOML the CLI reads, and imports Pollen's AHControl configs. Also picks the gesture file. |

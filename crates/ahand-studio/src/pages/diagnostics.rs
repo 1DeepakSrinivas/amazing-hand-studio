@@ -1,15 +1,16 @@
 //! Diagnostics: live servo table, bus scan and the low-level servo tools
-//! (ID, baud rate, EEPROM lock) that otherwise need Feetech's FD tool.
+//! (ID, baud rate, EEPROM lock) that otherwise need Feetech's FD tool, plus
+//! a shared-ID check and moves that need no replies (wiggle, middle).
 
 use std::collections::BTreeMap;
 
-use amazing_hand::bus::MAX_ID;
+use amazing_hand::bus::{Sharing, MAX_ID};
 use amazing_hand::config::FingerName;
 use eframe::egui::{self, Grid, RichText, Ui, Vec2};
 
 use crate::app::{pretty, State};
 use crate::widgets;
-use crate::worker::{Action, Cmd, Event, Link};
+use crate::worker::{self, Action, Cmd, Event, Link};
 
 /// Model number and firmware, or why they could not be read.
 type ServoInfo = Result<(u16, (u8, u8)), String>;
@@ -24,9 +25,12 @@ pub struct DiagnosticsPage {
     info: BTreeMap<u8, ServoInfo>,
     tool_id: u8,
     new_id: u8,
+    /// "Send to all" was clicked for this ID; waiting for the user to confirm.
+    confirm_blind: Option<u8>,
     new_baud: u32,
     goto_deg: f32,
     paused: bool,
+    sharing: BTreeMap<u8, Sharing>,
 }
 
 impl Default for DiagnosticsPage {
@@ -41,9 +45,11 @@ impl Default for DiagnosticsPage {
             info: BTreeMap::new(),
             tool_id: 1,
             new_id: 1,
+            confirm_blind: None,
             new_baud: 1_000_000,
             goto_deg: 0.0,
             paused: false,
+            sharing: BTreeMap::new(),
         }
     }
 }
@@ -80,6 +86,12 @@ impl DiagnosticsPage {
             Event::ScanDone => self.scanning = false,
             Event::Info(id, r) => {
                 self.info.insert(*id, r.clone());
+            }
+            Event::Shared(id, s) => {
+                self.sharing.insert(*id, *s);
+            }
+            Event::SharedFailed(id) => {
+                self.sharing.remove(id);
             }
             _ => {}
         }
@@ -316,6 +328,58 @@ impl DiagnosticsPage {
                 }
             });
             ui.horizontal(|ui| {
+                ui.label("Find it");
+                if ui
+                    .button("↔ Wiggle")
+                    .on_hover_text("Twitch the servo both ways and back. Needs no reply, and every servo sharing this ID moves.")
+                    .clicked()
+                {
+                    st.send(Cmd::Run {
+                        name: format!("wiggle servo {}", self.tool_id),
+                        actions: worker::wiggle_actions(self.tool_id),
+                        repeat: 1,
+                    });
+                }
+                if ui
+                    .button("⊙ Hold at middle")
+                    .on_hover_text("Torque on at raw 511 (SCS0009) or 2048 (STS3215), for fitting a horn. Needs no reply.")
+                    .clicked()
+                {
+                    st.torque = Some(true);
+                    st.send(Cmd::Run {
+                        name: format!("center servo {}", self.tool_id),
+                        actions: vec![Action::Center(vec![self.tool_id])],
+                        repeat: 1,
+                    });
+                }
+                if ui
+                    .button("Check for a shared ID")
+                    .on_hover_text("Reads the servo a few times. Garbled replies mean several servos answer on this ID.")
+                    .clicked()
+                {
+                    self.sharing.remove(&self.tool_id);
+                    st.send(Cmd::CheckShared(self.tool_id));
+                }
+                match self.sharing.get(&self.tool_id) {
+                    Some(Sharing::Alone { .. }) => {
+                        ui.label(RichText::new("✔ one servo").color(widgets::OK));
+                    }
+                    Some(Sharing::NoAnswer) => {
+                        ui.label(RichText::new("no answer").color(widgets::BAD));
+                    }
+                    Some(Sharing::Shared { clean, bad }) => {
+                        ui.label(
+                            RichText::new(format!(
+                                "⚠ {bad} of {} reads garbled: shared?",
+                                clean + bad
+                            ))
+                            .color(widgets::WARN),
+                        );
+                    }
+                    None => {}
+                }
+            });
+            ui.horizontal(|ui| {
                 ui.label("Change ID to");
                 ui.add(egui::DragValue::new(&mut self.new_id).range(0..=MAX_ID));
                 let clash = st.readings.contains_key(&self.new_id) && self.new_id != self.tool_id;
@@ -329,10 +393,40 @@ impl DiagnosticsPage {
                     });
                     self.tool_id = self.new_id;
                 }
+                if ui
+                    .button("Send to all")
+                    .on_hover_text("Broadcast: every servo on the bus takes this ID, no reply needed. Plug in only one servo.")
+                    .clicked()
+                {
+                    // Every servo on the bus obeys this; ask before sending.
+                    self.confirm_blind = Some(self.new_id);
+                }
                 if clash {
                     ui.label(RichText::new("⚠ another servo uses that ID").color(widgets::WARN));
                 }
             });
+            if let Some(n) = self.confirm_blind {
+                let known = st.readings.len();
+                let mut text = format!(
+                    "Every servo on the bus will become ID {n}. Unplug all but one servo first."
+                );
+                if known > 1 {
+                    text.push_str(&format!(
+                        " {known} servos are connected right now: all of them would share ID {n}."
+                    ));
+                }
+                widgets::callout(ui, widgets::WARN, text);
+                ui.horizontal(|ui| {
+                    if ui.button(format!("Send ID {n} to all")).clicked() {
+                        st.send(Cmd::AssignIdBlind(n));
+                        self.tool_id = n;
+                        self.confirm_blind = None;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_blind = None;
+                    }
+                });
+            }
             ui.horizontal(|ui| {
                 ui.label("Change baud to");
                 egui::ComboBox::from_id_salt("diag_baud")

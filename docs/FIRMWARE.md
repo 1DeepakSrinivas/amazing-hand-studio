@@ -93,7 +93,7 @@ the VS Code serial monitor), or use `ahand --via nrf -p <port> fw ...`.
 
 ```
 hand:~$ ah version
-#OK amazing-hand-fw 0.1.0 board=xiao_nrf54l15 model=SCS0009 hands=1 baud=1000000
+#OK amazing-hand-fw 0.2.0 board=xiao_nrf54l15 model=SCS0009 hands=1 baud=1000000
 hand:~$ ah scan 1 10
 #OK 8 servo(s): 1,2,3,4,5,6,7,8
 hand:~$ ah pose victory
@@ -108,7 +108,7 @@ Every command ends with a line that starts with `#OK` or `#ERR`.
 | `ah scan [from] [to]` | list answering IDs (default 1 to 30) |
 | `ah ping <id>` | check one servo |
 | `ah read <id>` | position, speed, load, voltage, temperature |
-| `ah setid <old> <new>` | change an ID (one servo on the bus) |
+| `ah setid <old> <new>` | change an ID (one servo on the bus). `ahand --via nrf set-id-broadcast <new>` does it without replies. |
 | `ah torque <on\|off> [id]` | all servos of the selected hands, or one |
 | `ah goto <id> <deg> [speed]` | move one servo, degrees from its mechanical middle |
 | `ah move <finger> <a1> <a2> [speed]` | move one finger, like Pollen's `Move_Index` |
