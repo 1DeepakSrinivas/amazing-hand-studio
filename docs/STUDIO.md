@@ -56,6 +56,7 @@ Nothing extra. Ports appear as `/dev/cu.usbserial-*` or `/dev/cu.usbmodem*`.
 | --- | --- |
 | Connect | Pick the Seeed Bus Servo Driver Board in USB mode (or any Feetech USB adapter), the XIAO nRF54L15 running this repo's firmware, or the simulator. Shows the board's wiring and power notes. |
 | Control | Gesture tiles with a picture of each pose, per-finger curl and sideways sliders (or raw M1/M2 angles), the demo loop and Pollen's finger test. Click a finger in the 3D view to select its sliders. |
+| IMU replay | Plays a session recorded by the wrist and finger-ring IMUs (`collector.py` folders) or a built-in demo clip on the simulated hand. Speed, fastest motor, sideways motion, what the middle and ring fingers do, loop, and a curl timeline to click through. Real servos come after servo setup. See [IMU-REPLAY.md](IMU-REPLAY.md). |
 | Servo setup | A wizard that gives factory-new servos (all ID 1) their IDs one at a time, checks that only one servo answers on each ID, holds each at its middle for fitting the horn, then checks the whole hand. When searches find nothing but servos move, it can set the ID without replies and you confirm by watching the servo twitch. Replaces Feetech's Windows-only FD tool. |
 | Calibrate | Motors off, put the fingers straight, one click stores every middle. Then test, nudge a middle while the finger moves, tick Reverse for a servo mounted backwards, and save. |
 | Diagnostics | Live table of position, speed, load, voltage and temperature per servo, a bus scan (optionally at every baud rate), and tools to change a servo's ID or baud rate, lock its settings and move it on its own. |
@@ -85,6 +86,7 @@ All taken with `--tour` in the simulator.
 | ![Connect](images/studio/01-connect.png) | ![Servo setup](images/studio/03-setup.png) |
 | ![Calibrate](images/studio/04-calibrate.png) | ![Diagnostics](images/studio/05-diagnostics.png) |
 | ![Hand settings](images/studio/06-settings.png) | ![Light theme](images/studio/07-control-light.png) |
+| ![IMU replay](images/studio/08-replay.png) | |
 
 ## Why egui
 

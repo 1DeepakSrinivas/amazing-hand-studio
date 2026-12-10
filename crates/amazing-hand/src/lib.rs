@@ -11,6 +11,7 @@
 //! * [`bus`]: Feetech requests on top of a transport (ping, read, write, sync write).
 //! * [`config`] and [`gesture`]: hand layout, calibration and the pose library.
 //! * [`hand`]: finger-level control and the demo loop.
+//! * [`imu`]: replay of a wrist and two finger-ring IMU recording on the hand.
 //!
 //! ```no_run
 //! use amazing_hand::{bus::Bus, config::Config, hand::Hands, transport::SerialTransport};
@@ -30,6 +31,7 @@ pub mod bus;
 pub mod config;
 pub mod gesture;
 pub mod hand;
+pub mod imu;
 pub mod sim;
 pub mod transport;
 

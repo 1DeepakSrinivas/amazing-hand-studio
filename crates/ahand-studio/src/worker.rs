@@ -13,9 +13,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use amazing_hand::bus::{Bus, ServoState, Sharing};
-use amazing_hand::config::{Config, FingerName, Side};
+use amazing_hand::config::{Config, FingerName, FingerPose, Side};
 use amazing_hand::gesture::Gesture;
 use amazing_hand::hand::Hands;
+use amazing_hand::imu::replay::{End, NodeStatus, Phase, Player, Report};
 use amazing_hand::sim::SimBus;
 use amazing_hand::transport::{NrfTransport, SerialTransport, Transport};
 use amazing_hand::{Error, Model};
@@ -149,6 +150,38 @@ pub enum Cmd {
     SimPlace(Vec<(u8, f32)>),
     /// Pause or resume background position reads.
     Polling(bool),
+    /// Play an IMU recording (simulator only for now). Replaces any running job.
+    Replay(ReplayJob),
+    /// Change the playback speed of the running replay.
+    ReplaySpeed(f32),
+}
+
+/// A replay ready to start: the player and a name for the activity line.
+pub struct ReplayJob {
+    /// Shown while it plays.
+    pub name: String,
+    /// Makes one frame per tick. Its start pose is replaced by where the
+    /// hand is when the replay starts.
+    pub player: Box<dyn FnOnce([FingerPose; 4]) -> Player + Send>,
+}
+
+impl std::fmt::Debug for ReplayJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ReplayJob({})", self.name)
+    }
+}
+
+/// Where a running replay is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReplayProgress {
+    /// Clip time, seconds.
+    pub t: f64,
+    /// Clip length, seconds.
+    pub duration: f64,
+    /// Ramping in or playing.
+    pub phase: Phase,
+    /// Wrist, index ring, thumb ring.
+    pub nodes: [NodeStatus; 3],
 }
 
 /// Severity of a log line.
@@ -215,6 +248,10 @@ pub enum Event {
     Info(u8, Result<(u16, (u8, u8)), String>),
     /// New middle positions were captured; this is the updated config.
     Calibrated(Config),
+    /// A replay advanced (sent at most once per tick).
+    ReplayProgress(ReplayProgress),
+    /// A replay ended: how (None: stopped or replaced) and its totals.
+    ReplayDone(Option<End>, Report),
 }
 
 /// Handle the UI keeps.
@@ -284,6 +321,13 @@ struct Job {
     wake: Instant,
 }
 
+struct Replay {
+    name: String,
+    player: Player,
+    period: Duration,
+    next: Instant,
+}
+
 struct Scan {
     queue: VecDeque<(Option<u32>, u8)>,
     found: Vec<u8>,
@@ -302,6 +346,7 @@ struct Worker {
     sim: Option<SimBus>,
     side: Option<Side>,
     job: Option<Job>,
+    replay: Option<Replay>,
     scan: Option<Scan>,
     polling: bool,
     next_poll: Instant,
@@ -320,6 +365,7 @@ impl Worker {
             sim: None,
             side: None,
             job: None,
+            replay: None,
             scan: None,
             polling: true,
             next_poll: Instant::now(),
@@ -343,6 +389,9 @@ impl Worker {
             if let Some(job) = &self.job {
                 deadline = deadline.min(job.wake);
             }
+            if let Some(r) = &self.replay {
+                deadline = deadline.min(r.next);
+            }
             if self.scan.is_some() {
                 deadline = now;
             }
@@ -361,6 +410,7 @@ impl Worker {
             }
             self.advance_scan();
             self.advance_job();
+            self.advance_replay();
             if self.hands.is_some()
                 && self.polling
                 && self.scan.is_none()
@@ -423,6 +473,7 @@ impl Worker {
         self.link = None;
         self.sim = None;
         self.job = None;
+        self.end_replay(None);
         self.scan = None;
         if was || reason.is_some() {
             (self.emit)(Event::Activity(None));
@@ -485,6 +536,7 @@ impl Worker {
             match cmd {
                 Cmd::CheckShared(id) => (self.emit)(Event::SharedFailed(id)),
                 Cmd::AssignIdBlind(id) => (self.emit)(Event::IdSendFailed(id)),
+                Cmd::Replay(_) => (self.emit)(Event::ReplayDone(None, Report::default())),
                 _ => {}
             }
             return;
@@ -503,6 +555,10 @@ impl Worker {
                 self.missing_since.clear();
             }
             Cmd::Torque(on) => {
+                if !on {
+                    // A running replay would keep sending goals and refill targets.
+                    self.stop_job(true);
+                }
                 let r = self.hands.as_mut().map(|h| h.torque(on)).transpose();
                 if !on {
                     self.targets.clear();
@@ -680,6 +736,12 @@ impl Worker {
                     }
                 }
             }
+            Cmd::Replay(job) => self.start_replay(job),
+            Cmd::ReplaySpeed(speed) => {
+                if let Some(r) = &mut self.replay {
+                    r.player.set_playback_speed(speed);
+                }
+            }
             Cmd::Connect(..) | Cmd::Polling(_) | Cmd::SetSide(_) => unreachable!(),
         }
     }
@@ -690,6 +752,116 @@ impl Worker {
                 self.log(Level::Info, format!("Stopped: {}", job.name));
             }
             (self.emit)(Event::Activity(None));
+        }
+        if let Some(name) = self.replay.as_ref().map(|r| r.name.clone()) {
+            if announce {
+                self.log(Level::Info, format!("Stopped: {name}"));
+            }
+            self.end_replay(None);
+        }
+    }
+
+    fn start_replay(&mut self, job: ReplayJob) {
+        self.stop_job(false);
+        self.scan = None;
+        if !matches!(self.link, Some(Link::Sim { .. })) {
+            self.log(
+                Level::Warn,
+                "Replay runs on the simulator for now; real servos come after servo setup",
+            );
+            (self.emit)(Event::ReplayDone(None, Report::default()));
+            return;
+        }
+        // Ramp in from where the first driven hand really is; targets are
+        // empty after connecting or motors-off, so they are only a fallback.
+        let hand = self.selected().first().copied().unwrap_or(0);
+        let read = self.hands.as_mut().map(|h| h.read_poses()).transpose();
+        let start = match read {
+            Ok(Some(p)) => p,
+            Ok(None) | Err(_) => FingerName::ALL.map(|f| {
+                self.targets
+                    .get(&(hand, f))
+                    .map(|&(a, b)| FingerPose::from_motors(a, b))
+                    .unwrap_or_default()
+            }),
+        };
+        let player = (job.player)(start);
+        let period = Duration::from_secs_f32(1.0 / player.settings().tick_hz.max(1.0));
+        if let Some(h) = &mut self.hands {
+            if let Err(e) = h.torque(true) {
+                // The page waits for this answer to leave the playing state.
+                (self.emit)(Event::ReplayDone(None, Report::default()));
+                return self.fail("torque", e);
+            }
+        }
+        (self.emit)(Event::Activity(Some(job.name.clone())));
+        self.replay = Some(Replay {
+            name: job.name,
+            player,
+            period,
+            next: Instant::now(),
+        });
+    }
+
+    fn end_replay(&mut self, end: Option<End>) {
+        if let Some(r) = self.replay.take() {
+            (self.emit)(Event::ReplayDone(end, r.player.report()));
+            (self.emit)(Event::Activity(None));
+            match end {
+                Some(End::Finished) => self.log(Level::Info, format!("Done: {}", r.name)),
+                Some(End::Stale(n)) => self.log(
+                    Level::Warn,
+                    format!("Replay stopped: the {n} sensor sent nothing for too long"),
+                ),
+                None => {}
+            }
+        }
+    }
+
+    /// Play every replay tick that is due, one frame each.
+    fn advance_replay(&mut self) {
+        let selected = self.selected();
+        loop {
+            let now = Instant::now();
+            let Some(r) = &mut self.replay else { return };
+            if now < r.next {
+                return;
+            }
+            let tick = r.player.tick();
+            r.next += r.period;
+            if r.next + r.period < now {
+                // Fell behind (a slow bus): carry on from now instead of rushing.
+                r.next = now + r.period;
+            }
+            let progress = ReplayProgress {
+                t: tick.t,
+                duration: r.player.duration(),
+                phase: tick.phase,
+                nodes: tick.nodes,
+            };
+            if tick.send {
+                let moves = tick.finger_moves();
+                let sent = self
+                    .hands
+                    .as_mut()
+                    .map(|h| h.move_fingers_each(&moves))
+                    .transpose();
+                if let Err(e) = sent {
+                    self.end_replay(None);
+                    return self.fail("replay", e);
+                }
+                for &h in &selected {
+                    for &(f, a1, a2, _) in &moves {
+                        self.targets.insert((h, f), (a1, a2));
+                    }
+                }
+                (self.emit)(Event::Targets(self.targets.clone()));
+            }
+            (self.emit)(Event::ReplayProgress(progress));
+            if let Phase::Done(end) = tick.phase {
+                self.end_replay(Some(end));
+                return;
+            }
         }
     }
 
@@ -1187,5 +1359,66 @@ mod tests {
             _ => None,
         });
         assert!(msg.is_some());
+    }
+
+    fn replay_job(motion: amazing_hand::imu::synth::Motion, speed: f32) -> ReplayJob {
+        use amazing_hand::imu::{Player, Settings};
+        let rec = Arc::new(motion.build());
+        let calib = rec.calibration.unwrap();
+        let s = Settings {
+            playback_speed: speed,
+            ..Settings::default()
+        };
+        ReplayJob {
+            name: "test clip".into(),
+            player: Box::new(move |start| Player::new(rec, calib, s, start)),
+        }
+    }
+
+    #[test]
+    fn replay_plays_on_the_simulator_and_reports() {
+        use amazing_hand::imu::mapping::FingerAngles;
+        use amazing_hand::imu::synth::Motion;
+        let h = Harness::new();
+        connect_sim(&h, Config::default_right());
+        let motion = Motion::still(1.0).with_index(|t| FingerAngles {
+            flex: if t > 0.2 { 40.0 } else { 0.0 },
+            ..Default::default()
+        });
+        h.dev.send(Cmd::Replay(replay_job(motion, 2.0)));
+        let mut saw_progress = false;
+        let mut index = None;
+        let (end, report) = h.wait_for(|e| match e {
+            Event::ReplayProgress(p) => {
+                saw_progress |= p.phase == Phase::Playing;
+                None
+            }
+            Event::Targets(t) => {
+                index = t.get(&(0, FingerName::Index)).copied();
+                None
+            }
+            Event::ReplayDone(end, report) => Some((*end, *report)),
+            _ => None,
+        });
+        assert_eq!(end, Some(End::Finished));
+        assert!(saw_progress);
+        assert!(report.frames > 1);
+        let (a, b) = index.expect("index target");
+        assert!((FingerPose::from_motors(a, b).flex - 40.0).abs() < 2.0);
+    }
+
+    #[test]
+    fn stop_ends_a_replay() {
+        use amazing_hand::imu::synth::Motion;
+        let h = Harness::new();
+        connect_sim(&h, Config::default_right());
+        h.dev.send(Cmd::Replay(replay_job(Motion::demo(), 1.0)));
+        h.wait_for(|e| matches!(e, Event::ReplayProgress(_)).then_some(()));
+        h.dev.send(Cmd::Stop);
+        let end = h.wait_for(|e| match e {
+            Event::ReplayDone(end, _) => Some(*end),
+            _ => None,
+        });
+        assert_eq!(end, None);
     }
 }

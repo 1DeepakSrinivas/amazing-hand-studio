@@ -19,6 +19,8 @@ use amazing_hand::{Error, Model};
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 
+mod replay;
+
 #[derive(Parser)]
 #[command(
     name = "ahand",
@@ -266,6 +268,19 @@ enum Cmd {
     /// Create or convert config files.
     #[command(subcommand)]
     Config(ConfigCmd),
+    /// Replay a wrist, index-ring and thumb-ring IMU recording on the hand.
+    ///
+    /// Reads a session folder from collector.py (or `demo`), maps the rings
+    /// to finger curl and spread, smooths and limits the motion, and sends
+    /// one frame per tick. For now it runs on the simulated hand (--sim) or
+    /// with --dry-run; real servos come after the servo setup in
+    /// docs/SERVO-SETUP.md.
+    Replay(replay::ReplayArgs),
+    /// Write a synthetic IMU session folder (the `demo` clip) in collector.py's layout.
+    ImuDemo {
+        /// Folder to create.
+        dir: PathBuf,
+    },
     /// Run a command on the nRF54L15 firmware shell (with --via nrf), e.g. `ahand --via nrf fw ah demo 1`.
     Fw {
         #[arg(trailing_var_arg = true, required = true)]
@@ -395,6 +410,11 @@ fn run(cli: Cli) -> Result<()> {
             return Ok(());
         }
         Cmd::Config(c) => return config_cmd(c),
+        Cmd::ImuDemo { dir } => return replay::write_demo(dir),
+        Cmd::Replay(a) if a.dry_run => return replay::dry_run(a),
+        Cmd::Replay(_) if !cli.sim => bail!(
+            "replay on real servos is not enabled yet (finish docs/SERVO-SETUP.md first); use --sim or --dry-run"
+        ),
         _ => {}
     }
 
@@ -646,7 +666,8 @@ fn run(cli: Cli) -> Result<()> {
                 nrf.command_with_timeout(&line, Duration::from_secs(120))?
             );
         }
-        Cmd::Ports | Cmd::Gestures | Cmd::Config(_) => unreachable!(),
+        Cmd::Replay(a) => replay::play(a, &mut hands)?,
+        Cmd::Ports | Cmd::Gestures | Cmd::Config(_) | Cmd::ImuDemo { .. } => unreachable!(),
     }
     Ok(())
 }

@@ -8,7 +8,7 @@ use feetech::model::reg;
 use feetech::Model;
 
 use crate::bus::Bus;
-use crate::config::{Config, FingerName, HandConfig, Side};
+use crate::config::{Config, FingerName, FingerPose, HandConfig, Side};
 use crate::gesture::{Gesture, Library, Step};
 use crate::{Error, Result};
 
@@ -159,6 +159,28 @@ impl Hands {
         self.write_moves(&moves)
     }
 
+    /// Move several fingers at once (one frame), each at its own speed, on
+    /// every selected hand. Used by IMU replay, where each finger travels a
+    /// different distance per tick.
+    ///
+    /// Each entry is `(finger, a1, a2, speed)`: degrees from the calibrated
+    /// middle, and rad/s.
+    pub fn move_fingers_each(&mut self, fingers: &[(FingerName, f32, f32, f32)]) -> Result<()> {
+        let moves: Vec<_> = self
+            .selected
+            .iter()
+            .flat_map(|h| {
+                fingers
+                    .iter()
+                    .map(move |&(f, a1, a2, speed)| (*h, f, a1, a2, speed))
+            })
+            .collect();
+        if moves.is_empty() {
+            return Ok(());
+        }
+        self.write_moves(&moves)
+    }
+
     /// Sides of the hands being driven, in config order.
     pub fn selected_sides(&self) -> Vec<Side> {
         self.hands().map(|h| h.side).collect()
@@ -241,6 +263,28 @@ impl Hands {
         Ok(ids.into_iter().zip(degs).collect())
     }
 
+    /// Present pose of each finger of the first driven hand, read from the
+    /// servos (gesture convention, order of [`FingerName::ALL`]).
+    pub fn read_poses(&mut self) -> Result<[FingerPose; 4]> {
+        let Some(&idx) = self.selected.first() else {
+            return Ok([FingerPose::default(); 4]);
+        };
+        let fingers = self.config.hands[idx].fingers.clone();
+        let ids: Vec<u8> = FingerName::ALL
+            .iter()
+            .flat_map(|f| fingers.get(*f).ids)
+            .collect();
+        let degs = self.bus.read_positions_deg(&ids)?;
+        Ok(FingerName::ALL.map(|f| {
+            let k = FingerName::ALL.iter().position(|g| *g == f).unwrap_or(0);
+            let c = fingers.get(f);
+            FingerPose::from_motors(
+                c.angle_from_servo(0, degs[2 * k]),
+                c.angle_from_servo(1, degs[2 * k + 1]),
+            )
+        }))
+    }
+
     /// Store the current servo positions as the calibrated middle positions.
     ///
     /// Same procedure as Pollen's `get_zeros`: torque off, the user places every
@@ -277,6 +321,25 @@ mod tests {
         servo
             .model
             .steps_to_deg(servo.read_u16(reg::PRESENT_POSITION))
+    }
+
+    #[test]
+    fn read_poses_matches_the_servos() {
+        let (mut hands, sim) = sim_hands(Config::default_right());
+        hands.run_gesture("close").unwrap();
+        let poses = hands.read_poses().unwrap();
+        let fingers = hands.config().hands[0].fingers.clone();
+        for (k, f) in FingerName::ALL.into_iter().enumerate() {
+            let c = fingers.get(f);
+            let want = FingerPose::from_motors(
+                c.angle_from_servo(0, pos(&sim, c.ids[0])),
+                c.angle_from_servo(1, pos(&sim, c.ids[1])),
+            );
+            assert!((poses[k].flex - want.flex).abs() < 0.5, "{f:?}");
+            assert!((poses[k].spread - want.spread).abs() < 0.5, "{f:?}");
+        }
+        // Closed fingers read as curled, not as the default open pose.
+        assert!(poses.iter().any(|p| p.flex.abs() > 10.0), "{poses:?}");
     }
 
     #[test]
