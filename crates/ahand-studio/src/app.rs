@@ -12,7 +12,7 @@ use eframe::egui::{self, Color32, RichText, Ui};
 use serde::{Deserialize, Serialize};
 
 use crate::hand_view::{HandDraw, Health};
-use crate::pages::{calibrate, connect, control, diagnostics, settings, setup};
+use crate::pages::{calibrate, connect, control, diagnostics, replay, settings, setup};
 use crate::tour::Tour;
 use crate::widgets;
 use crate::worker::{Action, Cmd, Device, Event, Level, Link, Stats};
@@ -24,6 +24,8 @@ pub enum Page {
     Connect,
     /// Gestures, live control, demo.
     Control,
+    /// Play an IMU recording on the hand.
+    Replay,
     /// Give each servo its ID.
     Setup,
     /// Middle positions and directions.
@@ -35,9 +37,10 @@ pub enum Page {
 }
 
 impl Page {
-    pub const NAV: [Page; 6] = [
+    pub const NAV: [Page; 7] = [
         Page::Connect,
         Page::Control,
+        Page::Replay,
         Page::Setup,
         Page::Calibrate,
         Page::Diagnostics,
@@ -48,6 +51,7 @@ impl Page {
         match self {
             Page::Connect => "Connect",
             Page::Control => "Control",
+            Page::Replay => "IMU replay",
             Page::Setup => "Servo setup",
             Page::Calibrate => "Calibrate",
             Page::Diagnostics => "Diagnostics",
@@ -59,6 +63,7 @@ impl Page {
         match self {
             Page::Connect => "🔌",
             Page::Control => "✋",
+            Page::Replay => "🎞",
             Page::Setup => "🔧",
             Page::Calibrate => "🎯",
             Page::Diagnostics => "📈",
@@ -70,6 +75,7 @@ impl Page {
         match self {
             Page::Connect => "Choose the USB adapter, the XIAO board or the simulator",
             Page::Control => "Play gestures, run the demo, move fingers live",
+            Page::Replay => "Play a recording from the wrist and finger-ring sensors",
             Page::Setup => "Give each new servo its ID, one at a time",
             Page::Calibrate => "Set each finger's middle position and direction",
             Page::Diagnostics => "Live readings, bus scan and servo tools",
@@ -537,6 +543,7 @@ pub struct App {
     pub state: State,
     pub connect: connect::ConnectPage,
     pub control: control::ControlPage,
+    pub replay: replay::ReplayPage,
     pub setup: setup::SetupPage,
     pub calibrate: calibrate::CalibratePage,
     pub diagnostics: diagnostics::DiagnosticsPage,
@@ -613,6 +620,7 @@ impl App {
             state,
             connect: Default::default(),
             control: Default::default(),
+            replay: Default::default(),
             setup: Default::default(),
             calibrate: Default::default(),
             diagnostics: Default::default(),
@@ -677,6 +685,7 @@ impl App {
             self.setup.on_event(&mut self.state, &ev);
             self.diagnostics.on_event(&mut self.state, &ev);
             self.calibrate.on_event(&mut self.state, &ev);
+            self.replay.on_event(&mut self.state, &ev);
         }
     }
 
@@ -861,6 +870,7 @@ impl eframe::App for App {
                 &mut self.state,
                 &mut self.calibrate,
                 &mut self.diagnostics,
+                &mut self.replay,
             );
         }
 
@@ -883,6 +893,7 @@ impl eframe::App for App {
         egui::CentralPanel::default_margins().show(ui, |ui| match self.state.page {
             Page::Connect => self.connect.ui(ui, &mut self.state),
             Page::Control => self.control.ui(ui, &mut self.state),
+            Page::Replay => self.replay.ui(ui, &mut self.state),
             Page::Setup => self.setup.ui(ui, &mut self.state),
             Page::Calibrate => self.calibrate.ui(ui, &mut self.state),
             Page::Diagnostics => self.diagnostics.ui(ui, &mut self.state),

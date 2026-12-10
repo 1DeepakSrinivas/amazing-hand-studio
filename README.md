@@ -141,6 +141,11 @@ AHControl tool. `ahand` reads `./hand.toml` when no `-c` is given.
 | `calibrate` | AHControl `get_zeros` |
 | `--side left`, `config init both` | `AmazingHand_Demo_Both.py` |
 
+`ahand replay <session folder>` plays a recording from wrist and finger-ring
+IMUs on the hand (simulator and dry run for now; see
+[docs/IMU-REPLAY.md](docs/IMU-REPLAY.md)). `ahand replay demo` uses a built-in
+synthetic clip.
+
 Run `ahand <command> --help` for options.
 
 ## Firmware for the XIAO nRF54L15
@@ -167,7 +172,7 @@ west flash
 | `shared/gestures.toml` | Gestures and the demo sequence |
 | `tools/gen_gestures.py` | Turns the TOML into the firmware's C table |
 | `config/` | Example hand configs |
-| `docs/` | Plan, wiring, firmware, desktop app and Feetech SDK notes |
+| `docs/` | Plan, wiring, firmware, desktop app, IMU replay and Feetech SDK notes |
 
 ## Tests
 

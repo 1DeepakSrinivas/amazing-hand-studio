@@ -159,6 +159,28 @@ impl Hands {
         self.write_moves(&moves)
     }
 
+    /// Move several fingers at once (one frame), each at its own speed, on
+    /// every selected hand. Used by IMU replay, where each finger travels a
+    /// different distance per tick.
+    ///
+    /// Each entry is `(finger, a1, a2, speed)`: degrees from the calibrated
+    /// middle, and rad/s.
+    pub fn move_fingers_each(&mut self, fingers: &[(FingerName, f32, f32, f32)]) -> Result<()> {
+        let moves: Vec<_> = self
+            .selected
+            .iter()
+            .flat_map(|h| {
+                fingers
+                    .iter()
+                    .map(move |&(f, a1, a2, speed)| (*h, f, a1, a2, speed))
+            })
+            .collect();
+        if moves.is_empty() {
+            return Ok(());
+        }
+        self.write_moves(&moves)
+    }
+
     /// Sides of the hands being driven, in config order.
     pub fn selected_sides(&self) -> Vec<Side> {
         self.hands().map(|h| h.side).collect()

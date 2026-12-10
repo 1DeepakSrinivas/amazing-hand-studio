@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::app::{LinkKind, Page, State};
-use crate::pages::{calibrate::CalibratePage, diagnostics::DiagnosticsPage};
+use crate::pages::{calibrate::CalibratePage, diagnostics::DiagnosticsPage, replay::ReplayPage};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
@@ -28,6 +28,8 @@ enum Step {
     DiagShot,
     Settings,
     SettingsShot,
+    Replay,
+    ReplayShot,
     Light,
     DarkShot,
     Done,
@@ -91,6 +93,7 @@ impl Tour {
         st: &mut State,
         calibrate: &mut CalibratePage,
         diagnostics: &mut DiagnosticsPage,
+        replay: &mut ReplayPage,
     ) {
         ctx.request_repaint_after(Duration::from_millis(30));
         match self.step {
@@ -165,6 +168,17 @@ impl Tour {
             }
             Step::SettingsShot if self.waited(800) => {
                 self.shot(ctx, "06-settings.png");
+                self.go(Step::Replay);
+            }
+            Step::Replay if self.waited(500) => {
+                st.page = Page::Replay;
+                replay.load_demo();
+                replay.play(st);
+                self.go(Step::ReplayShot);
+            }
+            // A few seconds in: the fist is closing.
+            Step::ReplayShot if self.waited(3200) => {
+                self.shot(ctx, "08-replay.png");
                 self.go(Step::Light);
             }
             Step::Light if self.waited(500) => {

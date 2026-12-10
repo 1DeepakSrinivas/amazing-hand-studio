@@ -169,3 +169,72 @@ fn scan_reports_silent_count() {
         .success()
         .stdout(contains("8 servo(s): [1, 2, 3, 4, 5, 6, 7, 8] (3 silent)"));
 }
+
+#[test]
+fn replay_demo_dry_run_reports() {
+    ahand()
+        .args(["replay", "demo", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(contains("calibration: stored with the session"))
+        .stdout(contains("frames sent"))
+        .stdout(contains("end: finished"));
+}
+
+#[test]
+fn imu_demo_session_replays_and_writes_ticks() {
+    let dir = std::env::temp_dir().join(format!("ahand-imu-{}", std::process::id()));
+    let session = dir.join("session");
+    ahand().arg("imu-demo").arg(&session).assert().success();
+    for f in ["wrist.csv", "index.csv", "thumb.csv", "session.json"] {
+        assert!(session.join(f).exists(), "{f}");
+    }
+    let csv = dir.join("ticks.csv");
+    ahand()
+        .arg("replay")
+        .arg(&session)
+        .args(["--dry-run", "--no-spread", "--csv"])
+        .arg(&csv)
+        .assert()
+        .success()
+        .stdout(contains("check against the collector's angles, index"))
+        .stdout(contains("end: finished"));
+    let ticks = std::fs::read_to_string(&csv).unwrap();
+    assert!(ticks.starts_with("t,phase,sent,index_curl,index_spread"));
+    assert!(ticks.lines().count() > 500);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn replay_runs_on_the_simulated_hand() {
+    ahand()
+        .args([
+            "--sim",
+            "replay",
+            "demo",
+            "--no-wait",
+            "--hold-unsensed",
+            "20",
+        ])
+        .assert()
+        .success()
+        .stdout(contains("end: finished"));
+}
+
+#[test]
+fn replay_on_real_servos_is_refused_for_now() {
+    ahand()
+        .args(["replay", "demo"])
+        .assert()
+        .failure()
+        .stderr(contains("SERVO-SETUP"));
+}
+
+#[test]
+fn replay_of_a_missing_session_fails_cleanly() {
+    ahand()
+        .args(["replay", "no-such-session-folder", "--dry-run"])
+        .assert()
+        .failure()
+        .stderr(contains("reading session"));
+}
