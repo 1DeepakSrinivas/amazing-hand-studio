@@ -11,7 +11,8 @@ use std::sync::Arc;
 use amazing_hand::config::{FingerPose, Side};
 use amazing_hand::imu::mapping::Unsensed;
 use amazing_hand::imu::replay::{
-    choose_calibration, compare_with_recorded, CalibrationSource, End, NodeStatus, Phase, Report,
+    choose_calibration, compare_with_recorded, uncalibrated_rings, CalibrationSource, End,
+    NodeStatus, Phase, Report,
 };
 use amazing_hand::imu::synth::Motion;
 use amazing_hand::imu::{Calibration, Node, Player, Recording, Settings, Tick};
@@ -122,6 +123,14 @@ impl ReplayPage {
                 "No calibration found: finger angles may be offset".into(),
             ),
         });
+        for n in uncalibrated_rings(&rec, &calib) {
+            notes.push(text(
+                widgets::WARN,
+                format!(
+                    "The {n} ring has no calibration (it joined after the first {FLAT_SECONDS:.0} s), so its finger will not move"
+                ),
+            ));
+        }
         for (k, c) in compare_with_recorded(&rec, &calib).into_iter().enumerate() {
             if let Some((flex, abd, _)) = c {
                 let finger = ["Index", "Thumb"][k];
@@ -337,6 +346,12 @@ impl ReplayPage {
                         st.send(Cmd::ReplaySpeed(self.settings.playback_speed));
                     }
                     ui.end_row();
+
+                    // Only speed reaches a running replay; lock the rest so the
+                    // preview keeps matching what the hand does.
+                    if self.playing {
+                        ui.disable();
+                    }
 
                     ui.label("Fastest motor");
                     ui.add(

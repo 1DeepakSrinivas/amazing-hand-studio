@@ -214,6 +214,15 @@ pub fn choose_calibration(
     }
 }
 
+/// Rings that have samples but no calibration reference (for example one
+/// that linked after the flat window). Replay never drives these fingers.
+pub fn uncalibrated_rings(rec: &Recording, calib: &Calibration) -> Vec<Node> {
+    [Node::Index, Node::Thumb]
+        .into_iter()
+        .filter(|&n| !rec.samples(n).is_empty() && calib.ring(n).is_none())
+        .collect()
+}
+
 /// Orientation of a node at time `t`.
 fn sample_at(samples: &[Sample], t: f64, stale_s: f64) -> (Option<Quat>, NodeStatus) {
     let k = samples.partition_point(|s| s.t <= t);
@@ -365,7 +374,12 @@ impl Player {
             self.t += clip_dt as f64;
             if self.t > self.rec.duration {
                 if self.s.looped && self.rec.duration > self.start_t {
+                    // Start over like a fresh replay: ramp to the first frame
+                    // at ramp speed, with the filters re-seeded there.
                     self.t = self.start_t;
+                    self.phase = Phase::RampIn;
+                    self.held = [None; 4];
+                    self.highpass = Default::default();
                 } else {
                     self.t = self.rec.duration;
                     self.phase = Phase::Done(End::Finished);
@@ -727,6 +741,50 @@ mod tests {
             assert!(rows > 1000);
             assert!(flex < 0.2 && abd < 0.2, "{flex} {abd}");
         }
+    }
+
+    #[test]
+    fn a_loop_ramps_back_to_the_first_frame() {
+        // Ends curled, starts open: the wrap must ramp, not snap.
+        let m = Motion::still(2.0).with_index(|t| FingerAngles {
+            flex: ramp(t, 0.5, 1.5, 60.0),
+            ..Default::default()
+        });
+        let rec = Arc::new(m.build());
+        let calib = rec.calibration.unwrap_or(Calibration::IDENTITY);
+        let s = Settings {
+            looped: true,
+            ..Settings::default()
+        };
+        let mut p = Player::new(rec, calib, s, ZERO);
+        let mut wrapped = false;
+        let mut was_playing = false;
+        for _ in 0..(4.0 * s.tick_hz) as usize {
+            let t = p.tick();
+            if was_playing && t.phase == Phase::RampIn {
+                wrapped = true;
+                break;
+            }
+            was_playing = t.phase == Phase::Playing;
+        }
+        assert!(wrapped, "a looped clip should ramp in again at the wrap");
+    }
+
+    #[test]
+    fn a_ring_that_joins_late_is_reported() {
+        let mut rec = Motion::still(4.0).build();
+        rec.calibration = None;
+        // The thumb ring links after the flat window.
+        let late: Vec<Sample> = rec
+            .samples(Node::Thumb)
+            .iter()
+            .copied()
+            .filter(|s| s.t > 2.5)
+            .collect();
+        rec.nodes[Node::Thumb.idx()] = late;
+        let (calib, source, _) = choose_calibration(&rec, None, 2.0);
+        assert_eq!(source, CalibrationSource::FirstSeconds);
+        assert_eq!(uncalibrated_rings(&rec, &calib), vec![Node::Thumb]);
     }
 
     #[test]

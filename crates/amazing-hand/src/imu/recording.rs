@@ -133,13 +133,19 @@ impl Recording {
         };
         let t0 = first.wrist_ms as f64;
         let mut last = t0;
+        // Added to every stamp after a wrist reboot, so time keeps going forward.
+        let mut offset = 0.0;
+        // Gap between the last two packets, used to place the first one after a reboot.
+        let mut step = 10.0;
         for p in packets {
-            // A wrist reboot sends the stamp backwards: continue from the last one.
-            let ms = if (p.wrist_ms as f64) < last {
-                last
-            } else {
-                p.wrist_ms as f64
-            };
+            let mut ms = p.wrist_ms as f64 + offset;
+            if ms < last {
+                // A wrist reboot sends the stamp backwards: continue one step on.
+                offset += last + step - ms;
+                ms = last + step;
+            } else if ms > last {
+                step = ms - last;
+            }
             last = ms;
             let t = (ms - t0) / 1000.0;
             rec.duration = t;
@@ -227,10 +233,13 @@ impl Recording {
 }
 
 /// Append a sample, keeping times strictly increasing.
-fn push_sample(v: &mut Vec<Sample>, s: Sample) {
-    if v.last().map_or(true, |l| s.t > l.t) {
+/// Append `s` if it is later than the last sample; returns whether it was kept.
+fn push_sample(v: &mut Vec<Sample>, s: Sample) -> bool {
+    let later = v.last().map_or(true, |l| s.t > l.t);
+    if later {
         v.push(s);
     }
+    later
 }
 
 type Parsed = (Vec<Sample>, Vec<RecordedAngles>, f64);
@@ -286,8 +295,8 @@ fn parse_csv(node: Node, text: &str) -> std::result::Result<Parsed, String> {
         } else {
             t - age / 1000.0
         };
-        push_sample(&mut samples, Sample { t: ts, q });
-        if node != Node::Wrist {
+        let kept = push_sample(&mut samples, Sample { t: ts, q });
+        if kept && node != Node::Wrist {
             if let [Some(a), Some(b), Some(c)] = ang_cols.map(|c| c.and_then(num)) {
                 recorded.push(RecordedAngles {
                     t: ts,
@@ -375,5 +384,29 @@ mod tests {
         assert_eq!(rec.samples(Node::Index).len(), 2);
         assert_eq!(rec.samples(Node::Thumb).len(), 0);
         assert!((rec.duration - 0.019).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_wrist_reboot_keeps_time_going() {
+        let node = NodeData {
+            quat: [1.0, 0.0, 0.0, 0.0],
+            ..NodeData::default()
+        };
+        let mk = |ms: u32| Packet {
+            version: 5,
+            flags: 0,
+            ring_seq: [0, 0],
+            wrist_seq: ms,
+            wrist_ms: ms,
+            nodes: [node; 3],
+            ring_age_ms: [0, 0],
+            link_mask: 0b11,
+            counters: Some([0; 3]),
+        };
+        // 5000 ms of uptime, then a reboot back to 0.
+        let rec = Recording::from_packets(&[mk(4980), mk(4990), mk(5000), mk(0), mk(10), mk(20)]);
+        let wrist = rec.samples(Node::Wrist);
+        assert_eq!(wrist.len(), 6, "no sample may be dropped after the reboot");
+        assert!((rec.duration - 0.050).abs() < 1e-9, "{}", rec.duration);
     }
 }

@@ -536,6 +536,7 @@ impl Worker {
             match cmd {
                 Cmd::CheckShared(id) => (self.emit)(Event::SharedFailed(id)),
                 Cmd::AssignIdBlind(id) => (self.emit)(Event::IdSendFailed(id)),
+                Cmd::Replay(_) => (self.emit)(Event::ReplayDone(None, Report::default())),
                 _ => {}
             }
             return;
@@ -554,6 +555,10 @@ impl Worker {
                 self.missing_since.clear();
             }
             Cmd::Torque(on) => {
+                if !on {
+                    // A running replay would keep sending goals and refill targets.
+                    self.stop_job(true);
+                }
                 let r = self.hands.as_mut().map(|h| h.torque(on)).transpose();
                 if !on {
                     self.targets.clear();
@@ -767,18 +772,25 @@ impl Worker {
             (self.emit)(Event::ReplayDone(None, Report::default()));
             return;
         }
-        // Start from where the first driven hand was last sent.
+        // Ramp in from where the first driven hand really is; targets are
+        // empty after connecting or motors-off, so they are only a fallback.
         let hand = self.selected().first().copied().unwrap_or(0);
-        let start = FingerName::ALL.map(|f| {
-            self.targets
-                .get(&(hand, f))
-                .map(|&(a, b)| FingerPose::from_motors(a, b))
-                .unwrap_or_default()
-        });
+        let read = self.hands.as_mut().map(|h| h.read_poses()).transpose();
+        let start = match read {
+            Ok(Some(p)) => p,
+            Ok(None) | Err(_) => FingerName::ALL.map(|f| {
+                self.targets
+                    .get(&(hand, f))
+                    .map(|&(a, b)| FingerPose::from_motors(a, b))
+                    .unwrap_or_default()
+            }),
+        };
         let player = (job.player)(start);
         let period = Duration::from_secs_f32(1.0 / player.settings().tick_hz.max(1.0));
         if let Some(h) = &mut self.hands {
             if let Err(e) = h.torque(true) {
+                // The page waits for this answer to leave the playing state.
+                (self.emit)(Event::ReplayDone(None, Report::default()));
                 return self.fail("torque", e);
             }
         }

@@ -9,7 +9,8 @@ use amazing_hand::config::FingerPose;
 use amazing_hand::hand::Hands;
 use amazing_hand::imu::mapping::Unsensed;
 use amazing_hand::imu::replay::{
-    choose_calibration, compare_with_recorded, CalibrationSource, End, Phase, Player, Report,
+    choose_calibration, compare_with_recorded, uncalibrated_rings, CalibrationSource, End, Phase,
+    Player, Report,
 };
 use amazing_hand::imu::synth::Motion;
 use amazing_hand::imu::{Calibration, Node, Recording, Settings};
@@ -126,6 +127,11 @@ pub fn prepare(a: &ReplayArgs) -> Result<(Arc<Recording>, Calibration, Settings)
             println!("calibration: none found, using identity (finger angles may be offset)")
         }
     }
+    for n in uncalibrated_rings(&rec, &calib) {
+        println!(
+            "warning: the {n} ring has no calibration (it joined late or was not in the flat window), so its finger will not move; give --calib"
+        );
+    }
     for (k, c) in compare_with_recorded(&rec, &calib).into_iter().enumerate() {
         if let Some((flex, abd, rows)) = c {
             let finger = ["index", "thumb"][k];
@@ -152,8 +158,10 @@ pub fn dry_run(a: &ReplayArgs) -> Result<()> {
 /// `ahand replay` on a hand (only the simulated one for now).
 pub fn play(a: &ReplayArgs, hands: &mut Hands) -> Result<()> {
     let (rec, calib, s) = prepare(a)?;
+    // Ramp in from where the fingers really are.
+    let start = hands.read_poses()?;
     hands.torque(true)?;
-    let mut player = Player::new(rec, calib, s, [FingerPose::default(); 4]);
+    let mut player = Player::new(rec, calib, s, start);
     let period = Duration::from_secs_f32(1.0 / s.tick_hz);
     let mut next = Instant::now();
     let mut ticks = Vec::new();
